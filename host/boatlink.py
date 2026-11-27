@@ -17,6 +17,9 @@ boatlink.py — ESP32BoatControl 上位机「后端」：多传输链路、心�
   不需要为每种链路各写一套。串口对象（pyserial.Serial）本来就是这个形状，直接复用。
 * `$TLM` 是扩展遥测帧（``key=value``），比 `$HB` 多了 roll/pitch、网络、堆内存、
   控制周期等信息；`$HB` 保持 15 字段不变，两者都会刷新 link_ok。
+* 多 IMU 支持（带 `$IMU` 帧的固件）：`$TLM` 末尾追加 `imus/fuse/kf`，另有 `$IMU` 帧描述
+  "每个传感器槽位"（型号/总线/地址或 CS/是否读得到）。`$IMU` 是 `imu` 系列命令的
+  应答帧，和 `$P` 一样在本模块内部被"吃掉"解析，不混进 request() 的人读行。
 * 只依赖标准库 + 可选 pyserial/bleak；缺依赖时给出 ``pip install ...`` 的明确提示。
 
 线程模型
@@ -81,6 +84,29 @@ STATE_NAMES = {
 
 MODE_NAMES = {0: "single", 1: "cascade"}
 
+#: 支持的 IMU 型号（`$IMU` 的 type 字段）。`unknown` 只会在探测失败时出现，
+#: 它不是"可配置型号"，所以不放进这份列表（`imu add` 时不能选它）。
+IMU_TYPES = ["mpu6050", "mpu6500", "mpu9250", "lsm6ds3", "lsm6ds3trc"]
+#: 型号显示名：GUI 列表/CLI 打印用；unknown 显示"未知"
+IMU_TYPE_NAMES = {
+    "mpu6050": "mpu6050",
+    "mpu6500": "mpu6500",
+    "mpu9250": "mpu9250",
+    "lsm6ds3": "lsm6ds3",
+    "lsm6ds3trc": "lsm6ds3trc",
+    "unknown": "未知",
+}
+#: 两种总线：i2c 地址 / spi 片选
+IMU_BUSES = ("i2c", "spi")
+#: 融合模式（参数 fuse）：0=只用互补滤波，1=自动（≥2 个传感器才用卡尔曼），2=强制卡尔曼
+FUSE_MODE_NAMES = {
+    0: "互补滤波",
+    1: "自动(≥2 用卡尔曼)",
+    2: "强制卡尔曼",
+}
+#: 融合模式的短名（GUI 下拉/状态文字用）
+FUSE_MODE_SHORT = {0: "互补滤波", 1: "自动", 2: "强制卡尔曼"}
+
 #: 参数表文件格式标识（上位机保存/写入参数表用，与 STM32 版保持一致）
 PARAM_FILE_FORMAT = "STM32BoatControl.params"
 PARAM_FILE_VERSION = 1
@@ -127,6 +153,14 @@ class DeviceState:
     loop_us: int = 0
     mode: int = 0
     firmware: str = ""
+
+    # ---- $TLM 新增的多 IMU 摘要（带多 IMU 的固件；旧固件不带这三个 key）----
+    #: 当前读取正常的 IMU 数量（`$TLM` 的 imus）。0 表示一个都读不到
+    imu_count: int = 0
+    #: 融合模式参数（`$TLM` 的 fuse）：0=互补 / 1=自动 / 2=强制卡尔曼
+    fuse_mode: int = 0
+    #: 本周期是否真的在用卡尔曼（`$TLM` 的 kf），由 fuse 与实际活跃数共同决定
+    kf_active: bool = False
 
     #: 该快照是否包含过 $TLM 数据（只收到 $HB 时为 False，GUI 显示 "—"）
     has_tlm: bool = False
@@ -481,6 +515,10 @@ class BoatLink:
         self.params: Dict[str, float] = {}
         #: 最近一帧 $NET 的解析结果（net_info() 用它）
         self.net: Dict[str, object] = {}
+        #: 最近一帧 $IMU 的解析结果（imu_info() 与 GUI 的 IMU 分组用它）
+        self.imu: Dict[str, object] = empty_imu()
+        #: 收到过几帧 $IMU：命令成功与否靠它判断（$IMU 不放进 response.lines）
+        self._imu_seq = 0
         #: 当前链路类型："serial" / "tcp" / "udp" / "ble"；未连接时为空串
         self.link_kind = ""
         self._last_hb_mono = 0.0
@@ -569,6 +607,7 @@ class BoatLink:
         self._last_tlm_mono = 0.0
         self.device = DeviceState()
         self.net = {}
+        self.imu = empty_imu()
         self.tuning = False
         self.connected = True
 
@@ -755,6 +794,100 @@ class BoatLink:
             raise LinkError("net 无有效 $NET 响应")
         return dict(self.net)
 
+    # ------------------------------------------------------------ 多 IMU 配置
+    #
+    # 协议要点（docs/IMU_PROTOCOL.md 第 6 节）：
+    #   `imu` 系列命令的应答是 "`$IMU` 帧 + `OK imu ...`"，`imu info <i>` 例外
+    #   （只回一行人读文本 `OK imu[i] ...`）。`$IMU` 帧已经像 `$P` 一样在
+    #   `_dispatch` 里被吃掉并解析进 `self.imu`，所以这里 request() 返回的
+    #   只有 OK/ERR，`self.imu` 才是传感器列表的真相。
+    #
+    # 所有方法都返回"本次应答后的状态快照"，GUI 拿到就直接重画列表，不必
+    # 再发一次 `imu` 查询（少一次往返，也避免状态在两次查询之间变化）。
+
+    @property
+    def imu_sensors(self) -> List[Dict[str, object]]:
+        """只读副本：当前 `$IMU` 里的传感器槽位列表（按 index 升序）。"""
+        return [dict(sensor) for sensor in self.imu.get("sensors", [])]  # type: ignore[arg-type]
+
+    def imu_snapshot(self) -> Dict[str, object]:
+        """返回 self.imu 的深一层浅拷贝（sensors 也复制，GUI 线程读安全）。"""
+        snapshot = dict(self.imu)
+        snapshot["sensors"] = self.imu_sensors
+        return snapshot
+
+    def imu_info(self, timeout: float = 2.0) -> Dict[str, object]:
+        """发 `imu` 读传感器列表与融合状态。"""
+        return self._imu_request("imu", timeout=timeout)
+
+    def imu_scan(self, timeout: float = 3.0) -> Dict[str, object]:
+        """发 `imu scan`：重新探测（自动模式）或重新校验（手工模式）。"""
+        return self._imu_request("imu scan", timeout=timeout)
+
+    def imu_auto(self, timeout: float = 3.0) -> Dict[str, object]:
+        """发 `imu auto`：清除手工配置、回到上电自动探测。"""
+        return self._imu_request("imu auto", timeout=timeout)
+
+    def imu_add(self, bus: str, pin, imu_type: str, timeout: float = 3.0) -> Dict[str, object]:
+        """手工添加一个传感器（立即写 NVS 并重新校验）。
+
+        :param bus: ``"i2c"`` 或 ``"spi"``
+        :param pin: I2C 地址（``68`` / ``0x6a`` / ``106``）或 SPI 的 CS 号（``4``）
+        :param imu_type: ``mpu6050`` / ``mpu6500`` / ``mpu9250`` / ``lsm6ds3`` / ``lsm6ds3trc``
+
+        参数在本地先校验/规范化，避免把明显写错的东西发到设备上才发现
+        （设备会回 `ERR imu: unknown type`，但那样用户还得再看一遍日志）。
+        """
+        bus_text = str(bus or "").strip().lower()
+        type_text = str(imu_type or "").strip().lower()
+        if bus_text not in IMU_BUSES:
+            raise ValueError(f"总线只能是 i2c 或 spi: {bus!r}")
+        if type_text not in IMU_TYPES:
+            raise ValueError(f"不支持的传感器型号: {imu_type!r}（可选 {', '.join(IMU_TYPES)}）")
+        pin_text = normalize_imu_pin(bus_text, pin)
+        # 为什么 I2C 地址下发时要额外加 0x：固件的 app_parse_u8() 先按
+        # strtoul(..., 0) 解析，裸写的 "68"/"69" 会被当成**十进制** 68/69
+        # （=0x44/0x45），并不是协议里说的 0x68/0x69；只有带字母的 "6a"/"6b"
+        # 才会落到十六进制分支。加 0x 前缀后两种固件实现都不会有歧义。
+        # 显示仍用 normalize_imu_pin 的裸十六进制（与 $IMU 回读一致）。
+        wire_pin = f"0x{pin_text}" if bus_text == "i2c" else pin_text
+        return self._imu_request(f"imu add {bus_text} {wire_pin} {type_text}", timeout=timeout)
+
+    def imu_del(self, index, timeout: float = 3.0) -> Dict[str, object]:
+        """删除手工配置里的第 index 项（0 起，对应 `$IMU` 里的 s<i>）。"""
+        try:
+            value = int(index)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"索引必须是整数: {index!r}") from exc
+        if value < 0:
+            raise ValueError(f"索引不能为负: {value}")
+        return self._imu_request(f"imu del {value}", timeout=timeout)
+
+    def imu_detail(self, index, timeout: float = 2.0) -> str:
+        """发 `imu info <i>`，返回设备给的人读文本（`OK imu[i] ...`）。"""
+        try:
+            value = int(index)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"索引必须是整数: {index!r}") from exc
+        if value < 0:
+            raise ValueError(f"索引不能为负: {value}")
+        lines = self._request_checked(f"imu info {value}", timeout=timeout)
+        return "\n".join(lines)
+
+    def _imu_request(self, command: str, timeout: float = 2.0) -> Dict[str, object]:
+        """发一条 imu 命令并按"有没有收到新的 $IMU 帧"判断应答是否完整。
+
+        为什么用 `_imu_seq` 而不是看 response.lines：`$IMU` 帧被 `_dispatch`
+        吃掉后不进 response，正常情况下 response 里只有 `OK imu ...` 一行；
+        如果设备只回 OK 却没发帧（或旧固件把命令当未知命令但回了 OK），
+        光看 OK 会误判成功，所以必须确认帧真的刷新了。
+        """
+        before = self._imu_seq
+        self._request_checked(command, timeout=timeout)
+        if self._imu_seq == before:
+            raise LinkError(f"{command} 未收到 $IMU 应答")
+        return self.imu_snapshot()
+
     def set_wifi(self, ssid: str, password: str = "") -> None:
         """保存 WiFi 账号并让设备重连。
 
@@ -889,6 +1022,14 @@ class BoatLink:
             self._handle_telemetry(line)
             return
 
+        if line.startswith("$IMU,"):
+            # $IMU 是 imu 系列命令的应答帧，地位与 $P 相同：解析进 self.imu 后
+            # **直接返回**，不塞进 pending.lines。否则 request('imu') 的返回值里
+            # 会混进一帧机器格式，调用方还得自己过滤；更重要的是 $IMU 必须在
+            # OK 之前被吃掉，request() 才能干净地在 OK 处结束。
+            self._handle_imu(line)
+            return
+
         if line.startswith("$NET,"):
             # $NET 是 `net` 命令的应答帧：解析进 self.net，同时也放进 pending，
             # 这样 request('net') 的调用方在返回值里能看到原始帧。
@@ -968,6 +1109,10 @@ class BoatLink:
             state.loop_us = self.device.loop_us
             state.mode = self.device.mode
             state.firmware = self.device.firmware
+            # 多 IMU 摘要也只有 $TLM 才带，$HB 到来时同样继承
+            state.imu_count = self.device.imu_count
+            state.fuse_mode = self.device.fuse_mode
+            state.kf_active = self.device.kf_active
             state.has_tlm = True
         self._emit_state(state)
 
@@ -1039,6 +1184,14 @@ class BoatLink:
             state.loop_us = _to_int(fields["loop"], state.loop_us)
         if "fw" in fields and fields["fw"]:
             state.firmware = fields["fw"]
+        # 多 IMU 摘要：旧固件不带这三个 key，此时 replace() 已经保留了上一帧的值，
+        # 所以这里只在 key 存在时覆盖（与上面其它字段同样的"缺 key 保留"语义）。
+        if "imus" in fields:
+            state.imu_count = _to_int(fields["imus"], state.imu_count)
+        if "fuse" in fields:
+            state.fuse_mode = _to_int(fields["fuse"], state.fuse_mode)
+        if "kf" in fields:
+            state.kf_active = bool(_to_int(fields["kf"]))
 
         self._emit_state(state)
         # $TLM 也是"链路活着"的证据（与 $HB 同等对待）
@@ -1061,6 +1214,64 @@ class BoatLink:
             "ble_conn": bool(_to_int(parts[7])),
             "ssid": parts[8].strip(),
         }
+
+    def _handle_imu(self, line: str) -> None:
+        """解析 `$IMU,n=..,nf=..,fuse=..,kf=..,sz=..,s0=<type>:<bus>:<pin>:<ok>,s1=...`。
+
+        容错原则与 `$TLM` 一致：
+        * 字段可缺、可乱序，未知 key 直接忽略（固件以后加字段不会让上位机崩）；
+        * `sz` 缺省时用实际解析到的槽位数；`n`/`nf` 缺省时按 `ok` 现算；
+        * 每个槽位 `type:bus:pin:ok` 里少几段也能接受（缺的段留空/记 0），
+          这样某一版固件少打一个字段不会导致整帧被丢掉。
+
+        为什么帧里用 `s<i>=` 的 key 而不是按出现顺序：协议保证 i 从 0 连续不跳号，
+        但按 key 取 index 更稳——将来若设备只回变化的槽位，索引也不会错位。
+        """
+        info: Dict[str, object] = empty_imu()
+        # fuse 是"参数"而不是每周期的测量值：帧里没写时沿用上一次的，
+        # 避免一帧字段不全就把 GUI 的融合方式显示闪回 0。
+        info["fuse"] = _to_int(self.imu.get("fuse"))
+        present = set()
+        sensors: List[Dict[str, object]] = []
+
+        for item in line.split(",")[1:]:
+            key, sep, value = item.partition("=")
+            if not sep:
+                continue
+            key = key.strip().lower()
+            value = value.strip()
+            if key in ("n", "nf", "fuse", "kf", "sz"):
+                info[key] = _to_int(value)
+                present.add(key)
+                continue
+            if len(key) > 1 and key[0] == "s" and key[1:].isdigit():
+                sensors.append(_parse_imu_sensor(value, int(key[1:])))
+
+        sensors.sort(key=lambda sensor: int(sensor["index"]))
+        info["sensors"] = sensors
+        # sz 以"设备说的"为准，但设备没给（或给 0 却有槽位）时用实际条数兜底
+        if sensors:
+            info["sz"] = max(_to_int(info.get("sz")), len(sensors))
+        if "n" not in present:
+            info["n"] = sum(1 for sensor in sensors if sensor["ok"])
+        if "nf" not in present:
+            info["nf"] = sum(1 for sensor in sensors if not sensor["ok"])
+
+        self.imu = info
+        self._imu_seq += 1
+        # 顺手同步到设备快照（不发状态回调）：`imu add/del` 之后 GUI 的
+        # 「IMU 数量 / 融合方式」不用等下一帧 $TLM 就能更新。
+        self.device.imu_count = _to_int(info.get("n"))
+        self.device.fuse_mode = _to_int(info.get("fuse"))
+        self.device.kf_active = bool(_to_int(info.get("kf")))
+        detail = ",".join(
+            f"s{sensor['index']}={sensor['type']}:{sensor['bus']}:{sensor['pin']}:{sensor['ok']}"
+            for sensor in sensors
+        ) or "无槽位"
+        self._log(
+            f"$IMU: {info['n']} 个正常 / {info['nf']} 个失败（槽位 {info['sz']}，"
+            f"融合 fuse={info['fuse']} kf={info['kf']}）[{detail}]"
+        )
 
     def _emit_state(self, state: DeviceState) -> None:
         """把新快照登记为当前状态，并刷新 link_ok、通知回调。"""
@@ -1107,6 +1318,100 @@ def _fmt_value(value) -> str:
         return str(value)
     text = f"{float(value):.3f}".rstrip("0").rstrip(".")
     return text or "0"
+
+
+# ---------------------------------------------------------------------------
+# 多 IMU：$IMU 结构、槽位文本、地址/CS 规范化
+#
+# 这些函数放在模块级而不是类里，是因为 GUI 的列表、CLI 的打印、selftest 的
+# 断言都要用同一套格式化/校验规则，三处各写一份迟早会悄悄不一致。
+# ---------------------------------------------------------------------------
+
+def empty_imu() -> Dict[str, object]:
+    """一帧"空"的 `$IMU` 快照：0 个正常、0 个失败、0 个槽位。
+
+    槽位列表是空 list 而不是 None，调用方可以直接遍历/取 len，不用先判空。
+    """
+    return {"n": 0, "nf": 0, "fuse": 0, "kf": 0, "sz": 0, "sensors": []}
+
+
+def _parse_imu_sensor(text: str, index: int) -> Dict[str, object]:
+    """解析 `s<i>=<type>:<bus>:<pin>:<ok>` 的值部分（缺段容错）。"""
+    parts = text.split(":")
+    type_text = (parts[0].strip().lower() if parts else "") or "unknown"
+    bus_text = parts[1].strip().lower() if len(parts) > 1 else ""
+    pin_text = parts[2].strip() if len(parts) > 2 else ""
+    ok = _to_int(parts[3]) if len(parts) > 3 else 0
+    return {
+        "type": type_text,
+        "bus": bus_text,
+        "pin": pin_text,
+        "ok": 1 if ok else 0,
+        "index": int(index),
+    }
+
+
+def imu_sensor_text(index: int, sensor: Dict[str, object]) -> str:
+    """把一个传感器槽位格式化成 GUI/CLI 的一行：``0  mpu6500  spi:4  正常``。
+
+    失败显示"失败"、`unknown` 型号显示"未知"——和协议文档里的界面要求一致；
+    型号名不再补零对齐（tkinter 列表默认是比例字体，补空格反而更乱）。
+    """
+    type_key = str(sensor.get("type", "unknown")).lower()
+    type_name = IMU_TYPE_NAMES.get(type_key, type_key or "未知")
+    bus = str(sensor.get("bus", "") or "?")
+    pin = str(sensor.get("pin", "") or "?")
+    status = "正常" if _to_int(sensor.get("ok")) else "失败"
+    return f"{int(index)}  {type_name}  {bus}:{pin}  {status}"
+
+
+def normalize_imu_pin(bus: str, pin) -> str:
+    """把用户输入的 I2C 地址 / SPI CS 规范化成 **$IMU 回读/界面显示** 的写法。
+
+    * **SPI**：CS 是十进制 GPIO 号（默认 4/13），统一成不带前导零的十进制。
+    * **I2C**：`$IMU` 里 pin 是"小写、两位、不带 0x"的十六进制（``68``/``6a``），
+      但 `imu add` 协议还接受 ``0x6a`` 和十进制 ``106``。这里统一成 $IMU 的形态，
+      保证"输入 → 回读 → 显示"三处一致，不会一会儿 `0x6A`、一会儿 `106`、
+      一会儿 `6a`。真正下发命令时 `imu_add()` 会给 I2C 地址补 ``0x`` 前缀，
+      因为固件解析器对裸写 "68" 有十进制歧义（详见 `imu_add` 的注释）。
+
+    歧义处理：纯数字串先按十六进制理解（因为 ``68``/``69``/``6a``/``6b`` 是协议
+    默认写法）；若解出来的值不是合法 7 位地址（>0x77），再按十进制理解
+    （``104``~``107`` 这种写法就是这么来的）。``0x`` 前缀一律按十六进制。
+    """
+    text = str(pin if pin is not None else "").strip().lower()
+    if not text:
+        raise ValueError("地址 / CS 不能为空")
+    if bus == "spi":
+        try:
+            value = int(text, 10)
+        except ValueError as exc:
+            raise ValueError(f"SPI CS 必须是十进制 GPIO 号: {pin!r}") from exc
+        if not 0 <= value <= 48:
+            raise ValueError(f"SPI CS 超出范围（0~48）: {value}")
+        return str(value)
+
+    if bus != "i2c":
+        raise ValueError(f"未知总线: {bus!r}")
+
+    value: Optional[int] = None
+    if text.startswith("0x"):
+        try:
+            value = int(text, 16)
+        except ValueError as exc:
+            raise ValueError(f"I2C 地址不是合法十六进制: {pin!r}") from exc
+    else:
+        try:
+            hex_value = int(text, 16)
+        except ValueError as exc:
+            raise ValueError(f"I2C 地址无法解析: {pin!r}") from exc
+        if 0x08 <= hex_value <= 0x77:
+            value = hex_value
+        elif text.isdigit() and 0x08 <= int(text, 10) <= 0x77:
+            value = int(text, 10)
+    if value is None or not (0x08 <= value <= 0x77):
+        raise ValueError(f"I2C 地址超出 7 位范围（0x08~0x77）: {pin!r}")
+    return f"{value:02x}"
 
 
 #: 链路类型的中文显示名（GUI/CLI/日志共用）
@@ -1371,6 +1676,11 @@ __all__ = [
     "NUS_TX_UUID",
     "STATE_NAMES",
     "MODE_NAMES",
+    "IMU_TYPES",
+    "IMU_TYPE_NAMES",
+    "IMU_BUSES",
+    "FUSE_MODE_NAMES",
+    "FUSE_MODE_SHORT",
     "LINK_KIND_NAMES",
     "PARAM_FILE_FORMAT",
     "PARAM_FILE_VERSION",
@@ -1379,4 +1689,7 @@ __all__ = [
     "parse_host_port",
     "save_params_file",
     "load_params_file",
+    "empty_imu",
+    "imu_sensor_text",
+    "normalize_imu_pin",
 ]

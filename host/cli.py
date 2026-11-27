@@ -19,11 +19,15 @@ cli.py — 终端版调参工具 / 硬件快速验证工具（支持串口 / WiF
 交互说明
 --------
 * 直接输入命令并回车（与固件命令表一致，如 `kp 2.5`、`mode cascade`、`save`）；
+* 以 `/` 开头的行 = 把 `/` 后面的内容**原样透传**给设备，例如
+  `/imu`、`/imu scan`、`/imu auto`、`/imu add i2c 6a lsm6ds3trc`、`/imu del 0`、
+  `/kp 3.2`——本地只认下面几个"看状态/退出"的斜杠命令，其余一律交给固件；
 * 空行 = 发一次心跳，同时打印当前状态；
 * `/state` 打印最近一帧心跳解析结果；`/tlm` 让设备立即回一帧遥测；`/net` 查网络状态；
-  `/dump` 读取全部参数；`/q` 退出；
+  `/imu` 查多 IMU 列表与融合状态；`/dump` 读取全部参数；`/q` 退出；
 * 本工具后台每 0.2s 自动发心跳，所以连接期间设备一直处于调参模式；
-* `--monitor` 不进入交互，只打印每帧遥测；`--csv PATH` 把每帧 $HB/$TLM 追加写成 CSV。
+* `--monitor` 不进入交互，只打印每帧遥测（每行带 `imus=` / `kf=`）；
+  `--csv PATH` 把每帧 $HB/$TLM 追加写成 CSV；`--imu` 读一次 IMU 列表后退出。
 """
 
 from __future__ import annotations
@@ -35,11 +39,13 @@ import time
 from boatlink import (
     DEFAULT_TCP_PORT,
     DEFAULT_UDP_PORT,
+    FUSE_MODE_SHORT,
     LINK_KIND_NAMES,
     BoatLink,
     DeviceState,
     LinkError,
     TelemetryRecorder,
+    imu_sensor_text,
     parse_host_port,
 )
 
@@ -67,6 +73,9 @@ def _print_telemetry(state: DeviceState) -> None:
     * 有 `$TLM` 就只打 `$TLM`（避免 20Hz 遥测 + 5Hz 心跳把屏幕刷成两倍长）；
     * 只有 `$HB`（旧固件 / 遥测关闭）时打心跳摘要，确保链路还活着看得见；
     * flush=True：输出被重定向到文件/管道时也能实时看到（否则块缓冲会憋住）。
+
+    多 IMU：每行都带 `imus=`（读取正常的传感器数）与 `kf=`（本周期是否在用
+    卡尔曼），`--monitor` 直接 grep 这两个字段就能判断融合有没有生效。
     """
     stamp = time.strftime("%H:%M:%S")
     if state.frame == "TLM" and state.has_tlm:
@@ -77,16 +86,36 @@ def _print_telemetry(state: DeviceState) -> None:
             f"gz={state.yaw_rate_dps:+7.1f} yaw={state.yaw_deg:+7.1f} "
             f"roll={state.roll_deg:+6.1f} pit={state.pitch_deg:+6.1f} sp={state.rate_setpoint_dps:+7.1f} "
             f"mode={mode:<7} rssi={state.rssi_dbm:>4} tcp={state.tcp_clients} ble={int(state.ble_on)} "
-            f"heap={state.heap_kb}KB loop={state.loop_us}us up={state.uptime_s}s fw={state.firmware}",
+            f"heap={state.heap_kb}KB loop={state.loop_us}us up={state.uptime_s}s fw={state.firmware} "
+            f"imus={state.imu_count} fuse={state.fuse_mode} kf={int(state.kf_active)}",
             flush=True,
         )
     elif not state.has_tlm:
         print(
             f"[{stamp}] HB  st={state.state_name:<8} arm={int(state.armed)} "
             f"rc={state.rc_thr_us}/{state.rc_rud_us} out={state.out_thr_us}/{state.out_rud_us} "
-            f"gz={state.yaw_rate_dps:+7.1f} yaw={state.yaw_deg:+7.1f} up={state.uptime_s}s",
+            f"gz={state.yaw_rate_dps:+7.1f} yaw={state.yaw_deg:+7.1f} up={state.uptime_s}s "
+            f"imus={state.imu_count} kf={int(state.kf_active)}",
             flush=True,
         )
+
+
+def _print_imu(imu: dict) -> None:
+    """打印一帧 `$IMU` 的摘要 + 每个槽位一行（CLI 的 --imu / 交互 /imu 共用）。"""
+    sensors = list(imu.get("sensors", []) or [])
+    fuse = int(imu.get("fuse", 0) or 0)
+    print(
+        f"  IMU: 正常={imu.get('n', 0)} 失败={imu.get('nf', 0)} "
+        f"槽位={imu.get('sz', len(sensors))} "
+        f"融合={fuse} {FUSE_MODE_SHORT.get(fuse, '?')} "
+        f"kf={int(imu.get('kf', 0) or 0)}"
+    )
+    for position, sensor in enumerate(sensors):
+        try:
+            index = int(sensor.get("index", position))
+        except (TypeError, ValueError):
+            index = position
+        print("    " + imu_sensor_text(index, sensor))
 
 
 def _wait_tuning(link: BoatLink, timeout: float = 3.0) -> bool:
@@ -144,6 +173,7 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--monitor", action="store_true", help="只打印遥测，不进入交互")
     parser.add_argument("--csv", metavar="PATH", help="把每帧遥测追加写入 CSV 文件")
     parser.add_argument("--dump", action="store_true", help="读取全部参数后退出")
+    parser.add_argument("--imu", action="store_true", help="读取 IMU 传感器列表与融合状态后退出")
     parser.add_argument("--flash-save", action="store_true", help="把当前参数保存到板载 Flash 后退出")
     parser.add_argument("--flash-load", action="store_true", help="从板载 Flash 重新载入参数后退出")
     parser.add_argument("--flash-info", action="store_true", help="打印板载参数存储状态后退出")
@@ -235,6 +265,9 @@ def main(argv: list[str]) -> int:
         if args.dump:
             _print_params(link.dump_params())
             return 0
+        if args.imu:
+            _print_imu(link.imu_info())
+            return 0
         if args.flash_save:
             link.save_flash()
             print("已保存到板载 Flash（掉电不丢）")
@@ -275,7 +308,10 @@ def main(argv: list[str]) -> int:
             return 0
 
         # ---- 交互模式 ----
-        print("输入命令（空行=心跳，/state=状态，/tlm=读遥测，/net=网络，/dump=读参数，/q=退出）")
+        print("输入命令（空行=心跳，/state=状态，/tlm=读遥测，/net=网络，/imu=IMU 列表，"
+              "/dump=读参数，/q=退出）")
+        print("提示：其它 /xxx 会去掉 / 后原样发给设备，例如 /imu scan、"
+              "/imu add i2c 6a lsm6ds3trc、/kp 3.2")
         if link.readonly:
             print("注意：UDP 为只读链路，命令不会发送；建议加 --monitor")
         while True:
@@ -313,6 +349,26 @@ def main(argv: list[str]) -> int:
                     _print_params(link.dump_params())
                 except LinkError as exc:
                     print(f"读参数失败: {exc}")
+                continue
+
+            if line.startswith("/"):
+                # 通用斜杠透传：去掉开头的 "/" 后把整行原样发给设备。
+                # 这样 /imu、/imu scan、/imu auto、/imu add i2c 6a lsm6ds3trc、
+                # /imu del 0、/imu info 0 都不用在客户端重新实现一遍解析——命令
+                # 语义永远以固件为准，固件以后加新命令这边自动可用。
+                command = line[1:].strip()
+                if not command:
+                    continue
+                try:
+                    reply = link.request(command, timeout=3.0)
+                except LinkError as exc:
+                    print(f"命令失败: {exc}")
+                    continue
+                for text in reply:
+                    print(f"  {text}")
+                # imu 系列命令的 $IMU 帧被后端吃掉解析，这里补打人类可读的列表
+                if command.split()[0].lower() == "imu":
+                    _print_imu(link.imu)
                 continue
 
             if not link.send(line):

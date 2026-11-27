@@ -9,6 +9,10 @@ mock_device.py — 用纯 Python 模拟一块跑着 ESP32BoatControl 固件的�
     * 参数按固件同样的范围限幅
     * **ESP32 新增**：`$TLM` 扩展遥测帧（按 telemhz 主动推送）、`$NET` 帧、
       `net / wifi / ble / telem / udpb / tlm` 命令
+    * **多 IMU**：`$IMU` 帧与 `imu / imu scan / imu auto / imu add / imu del / imu info`
+      命令；默认模拟 1 个 `mpu6050:i2c:68:1`，`--imu-multi` 时模拟
+      `mpu6500:spi:4` + `lsm6ds3trc:i2c:6a` 两个传感器（fuse=1 自动 -> kf=1）
+    * `$TLM` 末尾追加 `imus/fuse/kf`，参数表 37 项（新增 `fuse/kfqa/kfqb/kfr`）
 
 两种用法
 --------
@@ -45,8 +49,18 @@ TELEM_PROTOCOL_VERSION = 2
 FIRMWARE_VERSION = "0.3.0"
 HOST_TIMEOUT = 1.0
 
+#: 支持的 IMU 型号（与固件 `imu add` 的 type 取值一致；unknown 只用于"探测失败"的槽位）
+IMU_TYPES = ("mpu6050", "mpu6500", "mpu9250", "lsm6ds3", "lsm6ds3trc")
+#: 协议规定最多 4 个传感器同时工作（I2C + SPI 混合）
+IMU_MAX_SENSORS = 4
+#: 上电自动探测到的默认传感器（单传感器演示）
+DEFAULT_IMU_SINGLE = (("mpu6050", "i2c", "68", 1),)
+#: `--imu-multi` 时模拟的两个传感器：一个 SPI、一个 I2C，用来演示卡尔曼融合
+DEFAULT_IMU_MULTI = (("mpu6500", "spi", "4", 1), ("lsm6ds3trc", "i2c", "6a", 1))
+
 #: 与 ESP32 固件参数表保持一致：(默认值, 下限, 上限, 是否整型)
-#: 最后一项 telemhz 是 ESP32 新增的：主动遥测推送频率（0=关闭）
+#: telemhz 是 ESP32 新增的主动遥测推送频率（0=关闭）；
+#: fuse/kfqa/kfqb/kfr 是同一批新增的多 IMU 融合参数（表尾，总数 37）。
 PARAMS: Dict[str, Tuple[float, float, float, bool]] = {
     "mode": (0, 0, 1, True),
     "kp": (2.5, 0, 50, False),
@@ -81,6 +95,15 @@ PARAMS: Dict[str, Tuple[float, float, float, bool]] = {
     "imulpf": (30.0, 0, 200, False),
     "imudz": (0.05, 0, 5, False),
     "telemhz": (20, 0, 50, True),
+    # ---- 多 IMU / 卡尔曼融合（协议第 7 节，总数 33 -> 37）----
+    #: 融合模式：0=只用互补滤波，1=自动（≥2 个传感器才用卡尔曼），2=强制卡尔曼
+    "fuse": (1, 0, 2, True),
+    #: 卡尔曼过程噪声 Q_angle（deg²/s）
+    "kfqa": (3.0, 0, 100, False),
+    #: 卡尔曼陀螺零偏过程噪声 Q_bias（deg²/s³）
+    "kfqb": (10.0, 0, 100, False),
+    #: 卡尔曼测量噪声 R（deg²），多传感器时固件按 1/n 自动减小
+    "kfr": (80.0, 0.1, 1000, False),
 }
 
 
@@ -106,7 +129,8 @@ class MockSerial:
     TCP 服务器模式复用同一个类（见 `_TcpDevice`），保证两种用法协议完全一致。
     """
 
-    def __init__(self, verbose: bool = False, flash: MockFlash | None = None) -> None:
+    def __init__(self, verbose: bool = False, flash: MockFlash | None = None,
+                 imu_multi: bool = False) -> None:
         self.verbose = verbose
         self.flash = flash if flash is not None else MockFlash()
         self.is_open = True
@@ -155,6 +179,20 @@ class MockSerial:
         self.udp_broadcast = 0
         self._telem_last_hz = 20        # `telem on` 恢复用的"上次频率"
         self._last_telem = 0.0
+
+        # ---- 多 IMU 模拟状态（协议第 2/3/6 节）----
+        # `_imu_sensors` 是"槽位列表"，顺序即 $IMU 的 s0/s1/...；每项
+        # {type, bus, pin, ok}。默认模拟 1 个 mpu6050；--imu-multi 时 2 个。
+        self.imu_multi = bool(imu_multi)
+        self._imu_defaults = list(DEFAULT_IMU_MULTI if self.imu_multi else DEFAULT_IMU_SINGLE)
+        self._imu_sensors: List[Dict[str, object]] = [
+            self._make_imu_sensor(*spec) for spec in self._imu_defaults
+        ]
+        #: 是否处于"手工配置"模式（imu add/del 之后为 True，imu auto 清回 False）。
+        #: 真机把它存 NVS；mock 存在实例里，掉电重启就恢复默认列表。
+        self._imu_manual = False
+        # imu_ok 跟着"有没有一个读得到"走：全部失败时 $HB/$TLM 的 imu 字段应为 0
+        self._sync_imu_ok()
 
         self._watch = threading.Thread(target=self._timeout_watch, name="mock-timeout", daemon=True)
         self._watch.start()
@@ -236,12 +274,17 @@ class MockSerial:
             self.emit(self._tlm_line())
 
     def _tlm_line(self) -> str:
-        """拼一帧 `$TLM`（字段顺序与固件一致；数值都是"物理量 × 10"的整数）。"""
+        """拼一帧 `$TLM`（字段顺序与固件一致；数值都是"物理量 × 10"的整数）。
+
+        多 IMU 的三个 key 追加在**末尾**（协议第 5 节），旧上位机按 key 解析、
+        不认识的 key 直接忽略，所以老版本地面站收到也不会出问题。
+        """
         return (
             "$TLM,proto={proto},up={up},st={st},arm={arm},imu={imu},rc={rc},"
             "thr={thr},rud={rud},othr={othr},orud={orud},gz={gz},yaw={yaw},pid={pid},"
             "roll={roll},pit={pit},sp={sp},mode={mode},rssi={rssi},tcp={tcp},"
-            "ble={ble},heap={heap},loop={loop},fw={fw}".format(
+            "ble={ble},heap={heap},loop={loop},fw={fw},"
+            "imus={imus},fuse={fuse},kf={kf}".format(
                 proto=TELEM_PROTOCOL_VERSION,
                 up=int(time.monotonic() - self._created),
                 st=self.state,
@@ -266,6 +309,9 @@ class MockSerial:
                 heap=self.heap_kb,
                 loop=self.loop_us,
                 fw=FIRMWARE_VERSION,
+                imus=self._imu_active(),
+                fuse=int(self._params.get("fuse", 1) or 0),
+                kf=self._imu_kf(),
             )
         )
 
@@ -368,6 +414,190 @@ class MockSerial:
         self.emit(f"OK telem hz={hz}")
         return
 
+    # ------------------------------------------------------- 多 IMU 命令实现
+    #
+    # 这一组模拟的是固件 docs/IMU_PROTOCOL.md 第 2/3/6/9 节的行为：
+    #   * 上电自动探测得到 _imu_defaults；imu auto 清除手工配置回到它；
+    #   * imu add/del 改手工列表（真机立即写 NVS），并立即重新校验；
+    #   * 所有 imu 命令的应答都是"$IMU 帧 + OK ..."，imu info 只回人读的一行。
+
+    @staticmethod
+    def _make_imu_sensor(imu_type: str, bus: str, pin: str, ok: int) -> Dict[str, object]:
+        return {"type": imu_type, "bus": bus, "pin": str(pin), "ok": int(ok)}
+
+    def _imu_active(self) -> int:
+        """读取正常的传感器数（$IMU 的 n / $TLM 的 imus）。"""
+        return sum(1 for sensor in self._imu_sensors if sensor["ok"])
+
+    def _imu_failed(self) -> int:
+        return sum(1 for sensor in self._imu_sensors if not sensor["ok"])
+
+    def _imu_kf(self) -> int:
+        """本周期是否真的在用卡尔曼：fuse=2 有 1 个就够，fuse=1 要 ≥2 个。"""
+        fuse = int(self._params.get("fuse", 1) or 0)
+        active = self._imu_active()
+        if fuse == 2 and active >= 1:
+            return 1
+        if fuse == 1 and active >= 2:
+            return 1
+        return 0
+
+    def _sync_imu_ok(self) -> None:
+        """把"有没有可用的 IMU"同步到 $HB/$TLM 的 imu 字段与状态机。
+
+        协议第 9 节：n=0（所有传感器都读不到）时设备进 FAULT、不能解锁。
+        mock 也照此处理，这样"删到 0 个"能真实演示故障态。
+        """
+        self.imu_ok = 1 if self._imu_active() else 0
+        if not self.imu_ok:
+            self.state = 5  # FAULT
+        elif self.state == 5:
+            self.state = 1  # 恢复后回到 WAIT_ARM
+
+    def _imu_line(self) -> str:
+        """拼 `$IMU,n,nf,fuse,kf,sz,s0=...,s1=...`（字段顺序按协议第 3 节）。"""
+        parts = [
+            "$IMU",
+            f"n={self._imu_active()}",
+            f"nf={self._imu_failed()}",
+            f"fuse={int(self._params.get('fuse', 1) or 0)}",
+            f"kf={self._imu_kf()}",
+            f"sz={len(self._imu_sensors)}",
+        ]
+        for index, sensor in enumerate(self._imu_sensors):
+            parts.append(
+                f"s{index}={sensor['type']}:{sensor['bus']}:{sensor['pin']}:{sensor['ok']}"
+            )
+        return ",".join(parts)
+
+    def _emit_imu_state(self, ok_line: str) -> None:
+        """应答格式：先 `$IMU` 帧，再 `OK ...`（上位机 request() 在 OK 处收尾）。"""
+        self.emit(self._imu_line())
+        self.emit(ok_line)
+
+    @staticmethod
+    def _normalize_i2c_pin(text: str) -> str:
+        """`imu add i2c <addr>` 的地址规范化（设备侧独立实现，与上位机同规则）。
+
+        接受 ``0x6a`` / ``6a`` / ``106`` 三种写法，统一输出小写两位十六进制。
+        """
+        raw = str(text).strip().lower()
+        if raw.startswith("0x"):
+            value = int(raw, 16)
+        else:
+            value = int(raw, 16)
+            if not (0x08 <= value <= 0x77) and raw.isdigit():
+                value = int(raw, 10)
+        if not (0x08 <= value <= 0x77):
+            raise ValueError(f"i2c address out of range: {text}")
+        return f"{value:02x}"
+
+    def _cmd_imu(self, args: List[str]) -> None:
+        if not args:
+            self._emit_imu_state("OK imu")
+            return
+
+        sub = args[0].lower()
+
+        if sub == "scan":
+            # 重新探测：模拟"再扫一遍总线"。已知型号能重新读到；unknown（当初
+            # 就探测失败的槽位）保持失败——真机排障时正需要看到它一直是坏的。
+            for sensor in self._imu_sensors:
+                if sensor["type"] in IMU_TYPES:
+                    sensor["ok"] = 1
+            self._sync_imu_ok()
+            self._emit_imu_state("OK imu scan")
+            return
+
+        if sub == "auto":
+            # 清除手工配置，回到上电自动探测的结果
+            self._imu_sensors = [self._make_imu_sensor(*spec) for spec in self._imu_defaults]
+            self._imu_manual = False
+            self._sync_imu_ok()
+            self._emit_imu_state("OK imu auto")
+            return
+
+        if sub == "add":
+            if len(args) < 4:
+                self.emit("ERR imu: usage: imu add <i2c|spi> <addr|cs> <type>")
+                return
+            bus = args[1].lower()
+            pin_raw = args[2]
+            type_text = args[3].lower()
+            if bus not in ("i2c", "spi"):
+                self.emit("ERR imu: unknown bus (i2c|spi)")
+                return
+            if type_text not in IMU_TYPES:
+                self.emit("ERR imu: unknown type")
+                return
+            if len(self._imu_sensors) >= IMU_MAX_SENSORS:
+                self.emit(f"ERR imu: too many sensors (max {IMU_MAX_SENSORS})")
+                return
+            try:
+                if bus == "spi":
+                    if not str(pin_raw).isdigit():
+                        raise ValueError("cs")
+                    pin = str(int(str(pin_raw), 10))
+                else:
+                    pin = self._normalize_i2c_pin(pin_raw)
+            except ValueError:
+                self.emit(f"ERR imu: bad {'cs' if bus == 'spi' else 'address'}")
+                return
+            # 固件对"同一位置"只更新型号（见 IMU_AddManual），不报重复错误
+            for sensor in self._imu_sensors:
+                if sensor["bus"] == bus and sensor["pin"] == pin:
+                    sensor["type"] = type_text
+                    self._imu_manual = True
+                    self._sync_imu_ok()
+                    self._emit_imu_state("OK imu add")
+                    return
+            # 真机 add 之后会立即探测；mock 直接假设"接线正确、读得到"（ok=1）
+            self._imu_sensors.append(self._make_imu_sensor(type_text, bus, pin, 1))
+            self._imu_manual = True
+            self._sync_imu_ok()
+            self._emit_imu_state("OK imu add")
+            return
+
+        if sub == "del":
+            if len(args) < 2:
+                self.emit("ERR imu: usage: imu del <index>")
+                return
+            try:
+                index = int(args[1])
+            except ValueError:
+                self.emit("ERR imu: index out of range")
+                return
+            if not (0 <= index < len(self._imu_sensors)):
+                self.emit("ERR imu: index out of range")
+                return
+            self._imu_sensors.pop(index)
+            self._imu_manual = True
+            self._sync_imu_ok()
+            self._emit_imu_state("OK imu del")
+            return
+
+        if sub == "info":
+            if len(args) < 2:
+                self.emit("ERR imu: usage: imu info <index>")
+                return
+            try:
+                index = int(args[1])
+            except ValueError:
+                self.emit("ERR imu: index out of range")
+                return
+            if not (0 <= index < len(self._imu_sensors)):
+                self.emit("ERR imu: index out of range")
+                return
+            sensor = self._imu_sensors[index]
+            # 协议允许 info 回多行人读文本；第一行以 OK 开头，request() 在此收尾
+            self.emit(
+                f"OK imu[{index}] type={sensor['type']} bus={sensor['bus']} "
+                f"pin={sensor['pin']} ok={sensor['ok']}"
+            )
+            return
+
+        self.emit("ERR imu: unknown subcommand (imu / scan / auto / add / del / info)")
+
     # ------------------------------------------------------------ 命令解释器
     def _handle(self, line: str) -> None:
         self._last_rx = time.monotonic()
@@ -413,7 +643,8 @@ class MockSerial:
 
         if cmd == "help":
             self.emit("OK help (mock device: hb/hello/dump/get/set/mode/bench/thr/rud/stop/"
-                      "cal/zero/defaults/save/load/flash/reset/bye/net/wifi/ble/telem/udpb/tlm)")
+                      "cal/zero/defaults/save/load/flash/reset/bye/net/wifi/ble/telem/udpb/tlm/"
+                      "imu)")
             return
 
         if cmd == "version":
@@ -481,6 +712,11 @@ class MockSerial:
         if cmd == "tlm":
             self.emit(self._tlm_line())
             self.emit("OK tlm")
+            return
+
+        # ---- 多 IMU（协议第 6 节）：imu / imu scan / imu auto / imu add / imu del / imu info ----
+        if cmd == "imu":
+            self._cmd_imu(args)
             return
 
         if cmd == "dump":
@@ -654,10 +890,10 @@ class MockSerial:
 class _TcpDevice(MockSerial):
     """把 MockSerial 的 emit 改写到 socket 上，其余逻辑原样复用。"""
 
-    def __init__(self, send) -> None:
+    def __init__(self, send, imu_multi: bool = False) -> None:
         self._send = send
         # 注意：父类构造会启动线程，所以 _send 必须先就位
-        super().__init__(verbose=False)
+        super().__init__(verbose=False, imu_multi=imu_multi)
 
     def emit(self, line: str) -> None:
         self._send((line + "\r\n").encode("ascii", errors="replace"))
@@ -678,7 +914,7 @@ class _TcpHandler(socketserver.BaseRequestHandler):
             except OSError:
                 pass  # 客户端已断开：丢弃即可，设备逻辑不该因此崩溃
 
-        device = _TcpDevice(send)
+        device = _TcpDevice(send, imu_multi=bool(getattr(self.server, "imu_multi", False)))
         server = self.server  # type: ignore[assignment]
         server.register_client(conn)
         buffer = b""
@@ -713,9 +949,11 @@ class _MockTcpServerImpl(socketserver.ThreadingTCPServer):
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, address) -> None:
+    def __init__(self, address, imu_multi: bool = False) -> None:
         super().__init__(address, _TcpHandler)
         self.stopping = threading.Event()
+        #: 该服务器下每块"模拟板子"都用同一套 IMU 配置（单/多传感器）
+        self.imu_multi = bool(imu_multi)
         self._clients_lock = threading.Lock()
         self._clients: List[socket.socket] = []
 
@@ -753,9 +991,11 @@ class MockTcpServer:
         server.stop()
     """
 
-    def __init__(self, host: str = "127.0.0.1", port: int = 5765) -> None:
+    def __init__(self, host: str = "127.0.0.1", port: int = 5765,
+                 imu_multi: bool = False) -> None:
         self.host = host
         self.port = int(port)
+        self.imu_multi = bool(imu_multi)
         self._server: _MockTcpServerImpl | None = None
         self._thread: threading.Thread | None = None
 
@@ -764,7 +1004,7 @@ class MockTcpServer:
         if self._server is not None:
             raise RuntimeError("MockTcpServer 已经在运行")
         try:
-            self._server = _MockTcpServerImpl((self.host, self.port))
+            self._server = _MockTcpServerImpl((self.host, self.port), imu_multi=self.imu_multi)
         except OSError as exc:
             raise OSError(f"模拟设备 TCP 服务器启动失败: {exc}") from exc
         actual = int(self._server.server_address[1])
@@ -804,18 +1044,22 @@ def main(argv: list[str] | None = None) -> int:
         help="以 TCP 服务器模式运行并监听该端口（默认 5765）",
     )
     parser.add_argument("--host", default="0.0.0.0", help="监听地址（默认 0.0.0.0）")
+    parser.add_argument(
+        "--imu-multi", action="store_true",
+        help="模拟 2 个 IMU（mpu6500:spi:4 + lsm6ds3trc:i2c:6a），用于演示多传感器/卡尔曼融合",
+    )
     args = parser.parse_args(argv)
 
     if args.tcp is None:
         print("模拟设备脚本：默认无动作（被 import 时也不会启动任何线程）。")
-        print("用法: python mock_device.py --tcp 5765")
+        print("用法: python mock_device.py --tcp 5765 [--imu-multi]")
         print("然后用: python cli.py --tcp 127.0.0.1:5765 --monitor")
         return 0
 
     if not (0 <= args.tcp < 65536):
         print(f"端口不合法: {args.tcp}")
         return 2
-    server = MockTcpServer(args.host, args.tcp)
+    server = MockTcpServer(args.host, args.tcp, imu_multi=args.imu_multi)
     try:
         port = server.start()
     except OSError as exc:

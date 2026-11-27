@@ -89,6 +89,12 @@ typedef struct
 
     /* ---- 遥测（ESP32 新增，追加在表尾以保持旧参数兼容） ---- */
     float telem_hz;             /**< 主动推送遥测的频率（Hz，0=只应答查询） */
+
+    /* ---- 多 IMU 融合（ESP32 新增，只能追加在表尾） ---- */
+    uint8_t fuse_mode;          /**< 0=只用互补滤波, 1=自动(≥2 个传感器用卡尔曼), 2=强制卡尔曼 */
+    float kf_q_angle;           /**< 卡尔曼过程噪声 Q_angle (deg²/s) */
+    float kf_q_bias;            /**< 卡尔曼零偏过程噪声 Q_bias (deg²/s³) */
+    float kf_r;                 /**< 卡尔曼观测噪声 R (deg²)，多传感器时按 1/n 生效 */
 } boat_params_t;
 
 /** 载入出厂默认参数 */

@@ -28,8 +28,8 @@
 | `Core/Src/PID.c` | `src/PID.cpp` | **逐行照搬** | 只改成 C++ 编译单元 |
 | `Core/Src/params.c` | `src/params.cpp` | 照搬 | 描述表末尾追加 `telemhz`（33 项） |
 | `Core/Src/flash_param.c` | `src/param_store.cpp` | 重写实现 | Flash 页擦写 → NVS `Preferences`；镜像格式与 CRC32 保留 |
-| `Core/Src/attitude.c` | `src/attitude.cpp` | 移植 | HAL I2C → `Wire`；姿态算法与滤波顺序完全一致 |
-| `third/MPU6050-master` | `src/mpu6050.cpp` | **重写（更小）** | 去掉 Kalman 与 double；只保留自检/唤醒/量程/突发读 |
+| `Core/Src/attitude.c` | `src/attitude.cpp` | 移植 + 扩展 | 单传感器互补滤波保留；新增多传感器融合与每轴 2 状态卡尔曼 |
+| `third/MPU6050-master` | `src/imu.cpp` | **重写并扩展** | 去掉第三方驱动与 Kalman 实现；支持 MPU6050/6500/9250 + LSM6DS3/DS3TR-C，I2C 与 SPI，自动探测 + 手工配置 |
 | `Core/Src/pwm_input.c` | `src/pwm_input.cpp` | 重写 | TIM 输入捕获 → RMT 环形缓冲（1 MHz 时基） |
 | `Core/Src/pwm_output.c` | `src/pwm_output.cpp` | 重写 | TIM2 PWM → LEDC（50 Hz / 16 bit，µs API 不变） |
 | `Core/Src/uart_debug.c` | `src/link.cpp` | 重写为多链路 | 单串口 DMA → 行组装 + 命令队列 + 多 sink 广播 |
@@ -170,6 +170,56 @@ core0  WiFi/BT 协议栈（IDF 自带）
 
 ---
 
+### 5.4 多 IMU 抽象层与融合（后续追加）
+
+**为什么要抽象层**：原实现 `attitude.cpp` 直接调 `MPU6050_ReadRaw()`。要多支持 5 种型号 × 2 种
+总线之后，两个芯片族的差异会污染姿态算法：
+
+| 项 | InvenSense（6050/6500/9250） | ST（LSM6DS3 / DS3TR-C） |
+| --- | --- | --- |
+| WHO_AM_I | 0x75 → 0x68/0x70/0x71 | 0x0F → 0x69/0x6A |
+| 数据起点 | 0x3B，14 字节（加速度+温度+陀螺） | 0x22，12 字节（**陀螺+加速度**，顺序相反） |
+| 字节序 | 大端 | **小端** |
+| 陀螺刻度 | 16.4 LSB/(°/s) | 0.070 (°/s)/LSB |
+| 加速度刻度 | 16384 LSB/g | 0.000061 g/LSB |
+| 配置陷阱 | 0x1D 在 6050 上是 FF_THR，只有 6500/9250 是 ACCEL_CONFIG2 | FS 编码非单调（FS_XL=01 是 ±16g） |
+
+所以 `imu.cpp` 把"总线 + 寄存器 + 刻度"全部收敛成一张表，向外只暴露
+`gyro_dps[] / accel_g[]`；`attitude.cpp` 只依赖这个接口。
+
+**探测策略**：I2C 能扫地址，一定自动；SPI 没有地址，只能对**已知 CS**（默认 GPIO4/13）
+按两种协议试探。接的不是默认 CS 时自动探测会漏，用 `imu add spi <cs> <type>` 指定，
+配置存 NVS。手工模式下列表里**只会**用用户指定的槽位（不会和自动探测混在一起）。
+
+**融合设计**：
+
+```text
+每个传感器: 低通(imulpf) → 扣自己的零偏 → 死区(imudz)
+陀螺:      N 个等权平均  → 噪声降 √N（控制环真正受益的点）
+加速度:    各自算 roll/pitch，模长 0.6~1.6g 之外的剔除 → 平均
+融合:       n=1 或 fuse=0 → 互补滤波（与 STM32 版逐行一致）
+            n≥2 且 fuse≠0 → 每轴 2 状态卡尔曼，观测噪声 R/n
+```
+
+**卡尔曼实现**（`kf_update()`，经典两状态模型）：
+
+```text
+预测: angle += dt*(gyro - bias)
+      P00 += dt*(dt*P11 - P01 - P10 + Q_angle)
+      P01 -= dt*P11 ; P10 -= dt*P11 ; P11 += Q_bias*dt
+更新: y = meas - angle ; S = P00 + R/n ; K = P/S
+      angle += K0*y ; bias += K1*y ; P = (I - K) P
+```
+
+`n` 同时承担"多传感器融合"与"观测可信度"两个角色：R/n 等价于先做逆方差加权再做卡尔曼更新，
+数学一致但实现简单，且某个传感器被剔除时 n 自动变小、滤波器自然降低对观测的信任。
+
+**并发**：扫描由命令任务发起（持锁改表），感知路径用 **try-lock**：
+拿不到锁就跳过这一拍（返回 0），绝不把 5 ms 控制周期拖成几十毫秒；
+`IMU_GetActiveCount()` 读的是缓存字节，无锁安全。扫描结束按 (总线,引脚) 把旧零偏接回去。
+
+---
+
 ## 6. 安全相关的取舍
 
 1. **上电即安全态**：`PWM_OUTPUT_Init()` 先写占空比再启动；`PWM_OUTPUT_SetIdle()` 在参数载入前
@@ -188,8 +238,8 @@ core0  WiFi/BT 协议栈（IDF 自带）
 ## 7. 资源占用（本机实测）
 
 ```text
-RAM:   62 620 / 327 680 B  (19.1%)   ← 静态 + 全局，不含运行时堆
-Flash: 1 610 453 / 3 145 728 B (51.2%) ← WiFi + Bluedroid 是大头
+RAM:   63 124 / 327 680 B  (19.3%)   ← 静态 + 全局，不含运行时堆
+Flash: 1 623 677 / 3 145 728 B (51.6%) ← WiFi + Bluedroid 是大头
 ```
 
 - 控制任务栈 8 KB，遥测任务栈 6 KB；
@@ -206,7 +256,8 @@ Flash: 1 610 453 / 3 145 728 B (51.2%) ← WiFi + Bluedroid 是大头
 | 加参数 | `params.h` 结构体**末尾**加字段 → `params.cpp` 描述表末尾加一行 → `app_config.h` 加默认值 → `params.cpp` 的 `PARAM_ResetDefaults()` 加赋值 |
 | 加命令 | `src/app.cpp` 的 `app_console_handle()`（前缀常量不要和参数名冲突） |
 | 加遥测字段 | `src/telemetry.cpp` 的 `TELEM_BuildTLM()` 末尾追加 `key=value`；地面站按 key 解析，无需改旧代码 |
-| 换传感器（ICM20602 等） | 保留 `attitude.h` 接口，改 `mpu6050.cpp` 的寄存器与换算；`attitude.cpp` 只依赖 `MPU6050_ReadRaw()` 和 `APP_*_LSB_*` |
+| 换传感器（ICM20602 等） | 在 `src/imu.cpp` 里加一个型号分支：`imu_identify()` 的 ID 映射 + `imu_configure()` 的寄存器序列 + `imu_read_sample()` 的字节布局与量程换算；`attitude.cpp` 完全不用动 |
+| 加第 3 片 SPI 传感器 | `app_config.h` 加 `APP_PIN_IMU_CS2`，并在 `src/imu.cpp` 的 `spi_cs[]` 表里加一项 |
 | 换 BLE 栈省 Flash | 用 NimBLE-Arduino 替换 `ble_link.cpp` 的 Bluedroid 实现（接口不变），固件可压到 ~1.1 MB，就能用默认分区 + OTA |
 | 支持 SBUS/PPM | 仿照 `pwm_input.cpp` 写一个串口/边沿解析，在 `app.cpp` 里替换 `PWM_INPUT_GetPulseUs()` 的数据源 |
 

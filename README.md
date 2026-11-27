@@ -6,6 +6,10 @@
 
 - 一路油门直通、方向舵叠加 PID 增稳；两种控制模式：**单环角速度阻尼（默认）** / **串级航向保持**；
 - **同一套 ASCII 行协议**可走 USB 串口 / WiFi-TCP / BLE-NUS / UDP 广播四条链路，地面站不用改协议；
+- **多 IMU 兼容**：MPU6050 / MPU6500 / MPU9250（I2C）与 MPU6500 / LSM6DS3 / LSM6DS3TR-C（**SPI**），
+  I2C + SPI 最多同时挂 **4 个**；上电**自动探测**，探测不到可以用地面站 `imu add` 手工指定（掉电保存）；
+- **卡尔曼融合**：接 2 个以上传感器时自动切到"陀螺预测 + 加速度计观测"的两状态卡尔曼
+  （每轴估计角度与陀螺零偏），单传感器时保持原来的互补滤波（PID 参数不用重调）；
 - **即插即调**：不接上位机就是普通遥控船；接上后发心跳即进入调参模式，拔线 1 s 自动退出并回安全态；
 - **遥测**：`$HB`（与 STM32 版逐字段一致）+ `$TLM`（扩展帧：横滚/俯仰/期望角速度/RSSI/堆内存/控制周期）；
 - **参数掉电保存**：改完参数 2 s 自动写入 NVS（ESP32 的 Flash 键值区，自带磨损均衡），上电自动载入；
@@ -80,8 +84,11 @@ python host/cli.py --udp 5766 --monitor               # UDP 只监听
 | 接收机 CH2（方向舵） | **GPIO33** | RMT RX CH1，1 MHz 硬件采样 | 3.3 V | 50 Hz，1500 µs 中位 |
 | 油门电调（ESC） | **GPIO25** | LEDC CH0，50 Hz / 16 bit | 3.3 V | 1000 µs = 怠速 |
 | 方向舵机 | **GPIO26** | LEDC CH1，50 Hz / 16 bit | 3.3 V | 1500 µs = 机械中位 |
-| MPU6050 SDA | **GPIO21** | I2C（Wire）400 kHz | 3.3 V | 模块 VCC 接 3V3 |
-| MPU6050 SCL | **GPIO22** | I2C（Wire）400 kHz | 3.3 V | AD0 接地 → 地址 0x68 |
+| MPU6050（或 MPU6500/9250） | **GPIO21=SDA / GPIO22=SCL** | I2C（Wire）400 kHz | 3.3 V | 模块 VCC 接 3V3；AD0 接地 → 0x68 |
+| SPI 传感器 SCK | **GPIO18** | SPI（VSPI）1 MHz，mode 3 | 3.3 V | MPU6500 / LSM6DS3TR-C 走 SPI |
+| SPI 传感器 MISO | **GPIO19** | 同上 | 3.3 V | 建议 10k 上拉到 3V3 |
+| SPI 传感器 MOSI | **GPIO23** | 同上 | 3.3 V | |
+| SPI 片选 CS0 / CS1 | **GPIO4 / GPIO13** | GPIO 输出（平时高） | 3.3 V | 最多 2 片 SPI 传感器 |
 | 状态指示灯 | **GPIO2** | GPIO 输出 | — | 板载蓝色 LED，高电平点亮 |
 | USB 调参串口 | GPIO1 / GPIO3 | UART0（USB-UART 桥） | 3.3 V | 115200 8N1 |
 | 预留第三路 PWM | GPIO27 | LEDC CH2（未启用） | 3.3 V | 云台/第二推进器备用 |
@@ -94,6 +101,8 @@ python host/cli.py --udp 5766 --monitor               # UDP 只监听
 | 选择 | 理由 |
 | --- | --- |
 | 接收机 → GPIO32/33 | 这两个脚**支持内部下拉**：接收机没插时引脚不会浮空捡噪声（不会出现"油门乱跳"的假信号）；同时是 ADC1 通道，将来采电池电压方便 |
+| SPI 片选 → GPIO4/13 | 不用 GPIO5/12/15（strapping，上电电平会影响启动模式）；CS 平时拉高，正好满足 strapping 要求 |
+| 两片 SPI 共用一条总线 | SCK/MISO/MOSI 并联，各自独立 CS；I2C 还能再挂 2 个，一共 4 个传感器 |
 | 执行器 → GPIO25/26 | 无 strapping 功能、支持 LEDC、远离 Flash 与 UART0；上电瞬间不会影响启动模式 |
 | 状态灯 → GPIO2 | 开发板出厂接法（经限流电阻到地），作为低电流输出不影响启动 |
 | 避开 GPIO0/2/5/12/15 做大电流输出 | 这些是 strapping 引脚，上电电平会决定启动模式（0=下载模式，12/15=Flash 电压） |
@@ -128,6 +137,14 @@ ESP32 的 IO **只耐 3.3 V**，而航模接收机、老式电调、大扭矩舵
    MPU6050 SDA ───────┤ GPIO21│  (400kHz, 4.7k 上拉)  │
    MPU6050 SCL ───────┤ GPIO22│                       │
                       │       │                       │
+   ┌─ SPI 传感器（可选，最多 2 片）────────────────────┐│
+   │ SCK  ────────────┤ GPIO18│                        ││
+   │ MISO ────────────┤ GPIO19│  (10k 上拉)            ││
+   │ MOSI ────────────┤ GPIO23│                        ││
+   │ CS0  ────────────┤ GPIO4 │                        ││
+   │ CS1  ────────────┤ GPIO13│                        ││
+   └──────────────────┤       │                        ││
+                      │       │                       │
    板载 LED           │ GPIO2 │                       │
                       │ GND ──┴─ 所有 GND 必须共地    │
                       └──────────────────────────────┘
@@ -152,15 +169,15 @@ ESP32BoatControl/
 │   ├── app_config.h            ★ 引脚分配 + 外设参数 + 网络/遥测默认值 + 参数出厂值
 │   ├── app.h                   状态机/状态结构/控制任务接口
 │   ├── PID.h                   位置式 PID（抗饱和 + 微分低通 + 角度环绕）
-│   ├── attitude.h              MPU6050 姿态解算
+│   ├── attitude.h              姿态解算与融合（互补 / 卡尔曼）
+│   ├── imu.h                   ★ 多 IMU 抽象层（I2C/SPI、5 种型号、自动探测、手工配置）
 │   ├── pwm_input.h             接收机 PWM 输入（RMT）
 │   ├── pwm_output.h            执行器 PWM 输出（LEDC）
 │   ├── params.h / param_store.h 运行期参数表 / NVS 掉电保存
 │   ├── link.h                  ★ 统一链路层（串口/TCP/BLE 多路复用）
 │   ├── net_link.h              WiFi（STA/AP + TCP 服务端 + UDP 广播）
 │   ├── ble_link.h              BLE NUS 透传
-│   ├── telemetry.h             $HB / $TLM 遥测帧
-│   ├── mpu6050.h               最小 I2C 寄存器驱动
+│   ├── telemetry.h             $HB / $TLM / $IMU 遥测帧
 │   └── sys_time.h              esp_timer 微秒时基
 ├── src/                        同名 .cpp 实现 + main.cpp（setup/loop + 双核任务）
 ├── host/                       ★ Python 地面站（后端 boatlink.py + 前端 gui.py + CLI + mock + 自测）
@@ -274,6 +291,27 @@ GPIO32/33 │ pwm_input(RMT) ─┐                                   │
 上电/复位瞬间硬件输出就已经是安全态（LEDC 先写占空比再启动）；
 `stop` 命令、心跳超时、拔掉上位机都会让输出回到安全态。
 
+### 7.1 多 IMU 与融合（ESP32 新增）
+
+| 环节 | 做法 |
+| --- | --- |
+| 探测 | I2C 扫 0x68/0x69/0x6A/0x6B（读 WHO_AM_I）；SPI 对 CS0/CS1 分别按两种协议试探 |
+| 零偏 | `cal` 时**逐个传感器**各自校准（装机方向、器件个体差异都在这里吸收） |
+| 后处理 | 每个传感器独立做软件低通（`imulpf`）→ 扣自己的零偏 → 死区（`imudz`） |
+| 陀螺融合 | 所有可用传感器**等权平均**（N 个独立噪声，平均后噪声降 √N，这是控制环真正受益的地方） |
+| 姿态融合 | 每个传感器的加速度计算 roll/pitch，模长超出 0.6~1.6 g 的剔除；剩下的取平均 |
+| 互补滤波 | `fuse=0` 或只有 1 个传感器：θ = α(θ+ωdt) + (1−α)θ_acc（**与 STM32 版一致，PID 参数不用重调**） |
+| 卡尔曼 | `fuse=2` 或 `fuse=1` 且 ≥2 个传感器：每轴 2 状态（角度 + 零偏），陀螺预测、加速度计观测，观测噪声 `R/n` |
+
+卡尔曼参数（`fuse/kfqa/kfqb/kfr`）都可在线调：
+
+- `kfqa`（Q_angle，默认 3.0 deg²/s）：调大 → 更信任加速度计，收敛快但抗震动差；
+- `kfqb`（Q_bias，默认 10.0 deg²/s³）：调大 → 允许零偏漂移更快；
+- `kfr`（R，默认 80.0 deg²）：调大 → 更信任陀螺（姿态更平滑，但修正慢）。
+
+> 提示：船体增稳只用到 **偏航角速度**（陀螺 Z 轴），所以"多传感器融合"对控制最直接的收益是
+> **陀螺噪声降到 1/√N**；roll/pitch 的卡尔曼融合主要用于地面站显示和将来的横滚增稳。
+
 ---
 
 ## 8. 通信协议：四条链路同一套命令
@@ -303,6 +341,7 @@ GPIO32/33 │ pwm_input(RMT) ─┐                                   │
 | `$HB` | 设备→上位机 | `$HB,<proto>,<tuning>,<state>,<armed>,<imu>,<rcok>,<rcT>,<rcR>,<outT>,<outR>,<gz×10>,<yaw×10>,<pidus>,<运行秒>`（**与 STM32 版逐字段一致**） |
 | `$TLM` | 设备→上位机 | key=value 扩展帧，见第 9.2 节 |
 | `$NET` | 设备→上位机 | `$NET,<mode>,<ip>,<port>,<clients>,<rssi>,<ble_on>,<ble_conn>,<ssid>`（`mode`=off/ap/sta/connecting，`ssid` 在最后） |
+| `$IMU` | 设备→上位机 | `$IMU,n=<可用>,nf=<失败>,fuse=<0\|1\|2>,kf=<0\|1>,sz=<槽位>,s0=<type>:<bus>:<pin>:<ok>,...`，见 [docs/IMU_PROTOCOL.md](docs/IMU_PROTOCOL.md) |
 | `$P` | 设备→上位机 | `$P,<参数名>,<数值>`（`dump` 的响应，末尾跟 `OK dump <个数>`） |
 | `$F` | 设备→上位机 | `$F,stored=..,loaded=..,count=..,saves=..`（参数存储状态） |
 | `$BYE` | 设备→上位机 | `$BYE,<原因>` |
@@ -338,6 +377,13 @@ GPIO32/33 │ pwm_input(RMT) ─┐                                   │
 | **`ble on\|off\|status`** | BLE 广播开关/状态 |
 | **`telem <0~50>` / `telem on\|off`** | 遥测推送频率（0=关闭主动推送） |
 | **`udpb on\|off`** | UDP 广播遥测开关 |
+| **`imu`** | 传感器列表 + 融合状态，回 `$IMU` 帧 |
+| **`imu scan`** | 重新探测（I2C 扫描 + 两个 SPI 片选试探） |
+| **`imu auto`** | 清除手工配置，回到自动探测 |
+| **`imu add i2c <addr> <type>`** | 手工添加 I2C 传感器（`0x6a`、`6a`、`68` 都按十六进制；`106` 这种三位按十进制） |
+| **`imu add spi <cs> <type>`** | 手工添加 SPI 传感器（cs 是 GPIO 号） |
+| **`imu del <index>` / `imu info <index>`** | 删除手工项 / 查看单个传感器原始值与零偏 |
+| **`fuse <0\|1\|2>`、`kfqa/kfqb/kfr`** | 融合方式与卡尔曼参数（也是普通参数，可用 `set`） |
 | `zero` / `cal` | 航向清零 / 陀螺零偏校准（必须静止且未解锁） |
 | `bench on\|off` | 台架调试（忽略接收机，上位机直接控制） |
 | `thr <us>` / `rud <us>` | 台架模式下直接给输出脉宽 |
@@ -403,6 +449,9 @@ $TLM,proto=2,up=<秒>,st=<0..5>,arm=<0|1>,imu=<0|1>,rc=<0|1>,
 | `heap` | 剩余堆内存 | KB |
 | `loop` | 控制环实测周期滑动平均 | µs（200 Hz ≈ 5000） |
 | `fw` | 固件版本 | — |
+| `imus` | 参与融合的传感器个数 | 个 |
+| `fuse` | 融合方式参数（0/1/2） | — |
+| `kf` | 本周期实际是否在用卡尔曼 | 0/1 |
 
 地面站按 key 解析：**未知 key 忽略、缺 key 保留旧值**，所以以后加字段不会把旧上位机搞崩。
 
@@ -421,7 +470,7 @@ $TLM,proto=2,up=<秒>,st=<0..5>,arm=<0|1>,imu=<0|1>,rc=<0|1>,
 
 ## 10. 参数表与掉电保存
 
-- 参数表共 **33 项**（STM32 版的 32 项 + 新增 `telemhz`），名字与 `dump` 输出的键名一致；
+- 参数表共 **37 项**（STM32 版的 32 项 + 遥测 `telemhz` + 融合 `fuse/kfqa/kfqb/kfr`），名字与 `dump` 输出的键名一致；
 - 改动后 **静默 2 s 自动写入 NVS**（`autosave=1`，默认开），也可以 `save` 立即写；
 - 上电自动载入；`defaults` 恢复出厂并写回；`load` 丢弃未保存改动重新读；
 - 存储格式：`magic('BOAT') + 版本 + 参数个数 + CRC32 + 按参数表顺序的 float 数组`，
@@ -443,7 +492,8 @@ save                  # 立刻落盘（不等 2s）
 **务必先拆桨/垫空船体**，按顺序做：
 
 1. **只上 USB，不接电调**：串口应看到引脚表 + `ESP32BoatControl ready`；`status` 里 `imu=1`。
-   若 `imu=0`，看第 15 节（I2C 接线/地址）。
+   接着发 `imu` 确认传感器列表（`s0=mpu6050:i2c:68:1` 这种）。若 `n=0`，看第 15 节；
+   如果传感器接的是非默认 CS/地址，用 `imu add ...` 手工指定后 `cal` 重新校准。
 2. **接接收机（先不接电调/舵机）**：给接收机上电、对码，`status` 里应看到
    `rc: thr=1000us (period 20000us) rud=1500us`，`rc=1`。摇杆动，数值跟着变。
    周期不是 20 ms（50 Hz）也正常，100~250 Hz 都支持。
@@ -467,7 +517,7 @@ save                  # 立刻落盘（不等 2s）
 | 功能 | STM32F103 版 | ESP32 版 | 兼容性 |
 | --- | --- | --- | --- |
 | 控制律 / PID | `PID.c`，200 Hz | `PID.cpp`，逐行一致 | ✅ 行为不变 |
-| 姿态 | MPU6050 + 14 字节突发读 | 同一套算法，自写最小驱动（去掉了第三方 Kalman） | ✅ 参数不变 |
+| 姿态 | MPU6050 + 14 字节突发读 | **5 种型号 × I2C/SPI，最多 4 个**；单传感器仍用原互补滤波，≥2 个自动卡尔曼融合 | ✅ 单传感器行为不变 |
 | 接收机输入 | TIM1/TIM3 输入捕获（1 µs） | **RMT 硬件采样**（1 µs，环形缓冲） | ✅ 数值语义一致 |
 | 执行器输出 | TIM2 双路 PWM（1 µs 比较值） | **LEDC 50 Hz/16 bit**（0.3 µs 分辨率） | ✅ 对外 API 不变 |
 | 参数存储 | Flash 最后一页 + CRC32 | **NVS（Preferences）+ 同一套镜像格式/CRC** | ✅ 参数表顺序兼容 |
@@ -516,14 +566,33 @@ save                  # 立刻落盘（不等 2s）
     `on/off/1/0/true/false`。
 12. **分区表**：WiFi + Bluedroid 两个协议栈把固件顶到 1.61 MB，默认 1.31 MB app 分区
     直接链接失败；换 `huge_app.csv`（3 MB app）解决。
+13. **两个芯片族的寄存器差异**：MPU6050 的 `0x1D` 是 **FF_THR（自由落体阈值）**，
+    只有 MPU6500/9250 才是 `ACCEL_CONFIG2`；LSM6DS3TR-C 的数据从 `0x22` 起是
+    **陀螺在前、加速度在后**（与 InvenSense 相反）且为小端。按型号分支处理，写错会得到
+    "能读出数但完全不正确"的怪现象。
+14. **SPI 无地址，探测靠 CS**：只能对配置里的 CS（默认 GPIO4/13）试探；CS 接了别的脚就
+    探测不到，此时用 `imu add spi <cs> <type>` 指定。MISO 必须上拉（内置已开），否则
+    没插传感器时读到随机值可能被误判成"未知器件"。
+15. **扫描不能阻塞控制环**：`imu scan` 要几十毫秒，感知路径用 `try-lock`，
+    拿不到锁就跳过这一拍（`dt` 实测、$TLM 的 `loop` 会体现），绝不把 5 ms 的控制周期拖成 50 ms。
+16. **扫描后保留零偏**：重新扫描时按 (总线,引脚) 把已校准的零偏接回去，
+    否则 `imu add` 之后船会立刻开始漂。
 
 ---
 
 ## 14. 已知限制
 
-- **没有磁力计**：MPU6050 没有航向参考，`cascade` 模式的航向角是陀螺积分出来的，会缓慢漂移
-  （通常每分钟几度）。串级适合"保持当前航向"的短时机动，不能当绝对罗盘；长时间跑直线用
-  `single` 模式，或定期 `zero` 清零。
+- **没有磁力计**：MPU6050/MPU6500/MPU9250（AK8963 未使用）与 LSM6DS3TR-C 都没有可用的
+  航向参考，`cascade` 模式的航向角是陀螺积分出来的，会缓慢漂移（通常每分钟几度）。
+  串级适合"保持当前航向"的短时机动，不能当绝对罗盘；长时间跑直线用
+  `single` 模式，或定期 `zero` 清零。**多装几个 IMU 也不会修正这个漂移**（它们测的都是角速度），
+  只会把噪声降下来。
+- **上电校准时间随传感器数线性增加**：每个传感器 400 点 × 1 ms，2 个约 0.8 s、4 个约 1.6 s，
+  期间船必须静止（`cal` 同理）。
+- **SPI 默认只探测 2 片**（CS0/CS1）。要接第 3 片 SPI，需在 `app_config.h` 增加 CS 宏
+  并扩展 `src/imu.cpp` 里的 `spi_cs[]` 表（I2C 侧最多 2 个地址）。
+- **不同型号混装时按"同向安装"处理**：融合层不做安装方向矩阵，装反了就是反的
+  （可改 `APP_GYRO_YAW_SIGN`/`APP_ACCEL_*_SIGN`，但那是对全部传感器生效）。
 - **WiFi + BLE 同时开**：ESP32 单射频，两者共存会分时占用，功耗与延迟都会上升。
   只用一个时建议关掉另一个（`ble off` 或 `wifi off`），遥测频率也别开太高。
 - **BLE 吞吐**：默认 MTU 下遥测只有 ~4 Hz（见 9.3）；手机上把 MTU 协商到 200+ 才有 20 Hz。
@@ -541,7 +610,12 @@ save                  # 立刻落盘（不等 2s）
 
 | 现象 | 排查方向 |
 | --- | --- |
-| 状态灯 2 Hz 慢闪（FAULT），`imu=0` | MPU6050 未找到：3V3 供电、**GPIO21=SDA / GPIO22=SCL**、模块 AD0 接地；I2C 线太长就降速到 200 kHz；`Wire` 引脚在 `app_config.h` 里可改 |
+| 状态灯 2 Hz 慢闪（FAULT），`imu=0` | 先发 `imu` 看 `$IMU`：`n=0` 说明一个都没探到 → 查 I2C 供电/接线（GPIO21=SDA、GPIO22=SCL、AD0 接地）、SPI 的 CS 是否接了 4/13；接的不是默认脚就用 `imu add spi <cs> <type>` |
+| `$IMU` 里出现 `unknown` | 器件应答了但 WHO_AM_I 不认识（例如 0x68 上挂的是 DS3231 时钟）。换正确型号或用 `imu add` 明确指定；若型号确实不在支持列表，需要改 `src/imu.cpp` 的识别表 |
+| `imu add` 后该槽位 `ok=0` | 地址/CS 或型号写错；`imu info <i>` 看 err 计数；确认 SPI 模式 3、1 MHz，以及 CS 平时为高 |
+| 接了 2 个传感器但 `kf=0` | `fuse=1` 且只有 1 个读数正常时本来就不用卡尔曼；`set fuse 2` 可强制；再不行看 `$IMU` 里是否有 `ok=0` 的槽位 |
+| 卡尔曼姿态抖 / 反应慢 | `kfr` 调大更信任陀螺（更平滑但修正慢），`kfqa` 调大更信任加速度计；先保证船体静止时 `gz` 稳定 |
+| 上电要等 1~2 秒才有数据 | 正常：每个传感器 400 点零偏校准（约 0.4 s/个），4 个就要 1.6 s；期间船必须静止 |
 | `rc=0`、`rc: thr=0` | 接收机没对码/信号线没插；确认接 **GPIO32(CH1) / GPIO33(CH2)**；若用了 5 V 接收机，检查分压电阻 |
 | 摇杆方向反 | 接收机两路对调（GPIO32↔GPIO33），或改 `app_config.h` 的通道映射 |
 | 舵机方向反（打舵方向与船头偏转相反） | `rudinv 1`（立即生效、掉电保存）；只偏一点用 `trim` 微调 |
@@ -564,11 +638,14 @@ save                  # 立刻落盘（不等 2s）
 
 - 固件版本：`1.0.0-esp32`（`version` 命令查看；`platformio.ini` 的 `-DAPP_FW_VERSION` 可改）
 - 调参协议：**proto 1**（与 STM32 版一致：ASCII 命令 + `$READY/$HB/$P/$F/$BYE`）
-- 遥测协议：**proto 2**（`$TLM` 扩展帧 + `$NET`）
+- 遥测协议：**proto 2**（`$TLM` 扩展帧 + `$NET` + `$IMU` 传感器列表）
+- IMU：MPU6050 / MPU6500 / MPU9250（I2C）/ MPU6500、LSM6DS3、LSM6DS3TR-C（SPI），最多 4 个，
+  自动探测 + 手工指定，单传感器互补滤波 / 多传感器卡尔曼融合（`fuse` 切换）
 - 硬件：YwRobot ESP32 EZ / ESP32-WROOM-32，4 MB Flash，Arduino-ESP32 v2.0.17（IDF 4.4.7）
 - 地面站：`host/`（`boatlink.py` 后端 + `gui.py` 前端 + `cli.py` + `mock_device.py` + `selftest.py`）
   参数表文件格式仍为 `STM32BoatControl.params` v1（JSON），可与 STM32 版互相导入导出
 - 参考资料：
   - 控制律/协议/参数的原始设计见 [../../STM32BoatControl/README.md](../../STM32BoatControl/README.md)
   - 移植细节（模块映射、时序、取舍）见 [docs/PORTING.md](docs/PORTING.md)
+  - 多 IMU 帧格式与命令契约见 [docs/IMU_PROTOCOL.md](docs/IMU_PROTOCOL.md)
   - 地面站用法见 [host/README.md](host/README.md)

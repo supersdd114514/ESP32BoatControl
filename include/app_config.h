@@ -139,36 +139,90 @@
 #define APP_PWM_OUT_MAX_US          (2000U)
 
 /* ==========================================================================
- * 六、MPU6050
+ * 六、IMU（MPU6050 / MPU6500 / MPU9250 / LSM6DS3 / LSM6DS3TR-C）
+ * --------------------------------------------------------------------------
+ *  I2C 总线（所有型号都支持）
+ *    GPIO21 = SDA, GPIO22 = SCL, 400kHz；地址 0x68/0x69（InvenSense）
+ *    或 0x6A/0x6B（ST，SA0 决定 0x6A/0x6B）
+ *
+ *  SPI 总线（MPU6500/MPU9250/LSM6DS3/LSM6DS3TR-C 支持；MPU6050 只有 I2C）
+ *    GPIO18 = SCK, GPIO19 = MISO, GPIO23 = MOSI（ESP32 VSPI 默认脚）
+ *    GPIO4  = CS0（第一片 SPI 传感器）
+ *    GPIO13 = CS1（第二片 SPI 传感器）
+ *
+ *  ⚠️ SPI 的 CS 平时必须为高电平；ESP32 启动时会读 strapping 脚，
+ *     所以这里刻意避开 GPIO0/2/5/12/15 做 CS（GPIO4/13 没有 strapping 功能）。
+ *  ⚠️ MISO 建议 10k 上拉到 3V3（内置上拉也开了），否则没插传感器时读到随机值。
+ *
+ *  自动探测：I2C 一定能扫到；SPI 只能对上面这两个 CS 试探。
+ *  CS 接了别的脚 / 传感器地址被改过时，用 `imu add ...` 手工指定（见 README）。
  * ========================================================================== */
-/** I2C 7 位地址（Arduino Wire 用 7 位；AD0 接地 = 0x68） */
+/** I2C 7 位地址（Arduino Wire 用 7 位；AD0/SA0 接地 = 0x68 / 0x6A） */
 #define APP_IMU_I2C_ADDR            (0x68U)
-/** I2C 总线频率：400kHz（MPU6050 支持，14 字节突发读约 0.4ms） */
+/** I2C 总线频率：400kHz（14 字节突发读约 0.4ms） */
 #define APP_IMU_I2C_HZ              (400000U)
 /** 单次 I2C 事务超时 */
 #define APP_IMU_I2C_TIMEOUT_MS      (10U)
+
+/** SPI 引脚（ESP32 VSPI） */
+#define APP_PIN_IMU_SCK             (18)
+#define APP_PIN_IMU_MISO            (19)
+#define APP_PIN_IMU_MOSI            (23)
+/** 两片 SPI 传感器的片选（最多 2 片；I2C 还能再挂 2 个，共 4 个） */
+#define APP_PIN_IMU_CS0             (4)
+#define APP_PIN_IMU_CS1             (13)
+/** SPI 时钟：MPU6500 寄存器访问上限 1MHz，LSM6DS3 上限 10MHz，统一用 1MHz 最稳 */
+#define APP_IMU_SPI_HZ              (1000000U)
+/** SPI 模式：两颗芯片都支持 mode 3（CPOL=1, CPHA=1；LSM6DS3TR-C 只支持 mode 3）。
+ *  这里写数值 3 而不是 SPI_MODE3，避免 app_config.h 被不含 Arduino.h 的文件先包含时报未定义。 */
+#define APP_IMU_SPI_MODE            (3U)
+
 /** 陀螺量程 FS_SEL：0=±250, 1=±500, 2=±1000, 3=±2000 (°/s) */
 #define APP_GYRO_FS_SEL             (3U)
-/** 与 FS_SEL 对应的换算系数（LSB/(°/s)）：131 / 65.5 / 32.8 / 16.4 */
+/** 与 FS_SEL 对应的换算系数（LSB/(°/s)）：131 / 65.5 / 32.8 / 16.4（InvenSense） */
 #define APP_GYRO_LSB_PER_DPS        (16.4f)
 /** 加速度量程：0=±2g, 1=±4g, 2=±8g, 3=±16g */
 #define APP_ACCEL_FS_SEL            (0U)
 #define APP_ACCEL_LSB_PER_G         (16384.0f)
+/** ST 芯片的量程选择（与 InvenSense 的编码不同，别混用） */
+#define APP_ST_GYRO_FS_SEL          (3U)   /* 3 = ±2000 dps → 70 mdps/LSB */
+#define APP_ST_ACCEL_FS_SEL         (0U)   /* 0 = ±2g → 0.061 mg/LSB */
+#define APP_ST_GYRO_DPS_PER_LSB     (0.070f)
+#define APP_ST_ACCEL_G_PER_LSB      (0.000061f)
+
 /** 数字低通滤波：3 = 44Hz 带宽（陀螺内部采样率 1kHz） */
 #define APP_IMU_DLPF_CFG            (3U)
-/** 采样分频：1kHz / (1+4) = 200Hz，与主循环同频 */
+/** MPU6500 的加速度数字低通（ACCEL_CONFIG2，0x1D）：3 = 41Hz */
+#define APP_IMU_ACCEL_DLPF_CFG      (3U)
+/** MPU6050/6500 采样分频：1kHz / (1+4) = 200Hz，与主循环同频 */
 #define APP_IMU_SMPLRT_DIV          (4U)
+/** LSM6DS3TR-C 输出速率编码（0x5 = 208Hz，贴近 200Hz 控制环） */
+#define APP_ST_ODR_208HZ            (0x5U)
 /** 上电陀螺零偏校准采样点数与采样间隔（校准时船必须静止） */
 #define APP_IMU_CALIB_SAMPLES       (400U)
 #define APP_IMU_CALIB_DELAY_MS      (1U)
 /** 连续读失败多少次判定传感器掉线 */
 #define APP_IMU_ERROR_LIMIT         (50U)
-/** 姿态角互补滤波系数（越大越信任陀螺，越小越信任加速度计） */
+/** 加速度模长健康区间（g）：超出这个范围说明该传感器在剧烈震动/饱和，本轮不参与融合 */
+#define APP_IMU_ACCEL_NORM_MIN      (0.60f)
+#define APP_IMU_ACCEL_NORM_MAX      (1.60f)
+/** 姿态角互补滤波系数（越大越信任陀螺，越小越信任加速度计）——仅 fuse=0/单传感器时使用 */
 #define APP_ATT_COMP_ALPHA          (0.98f)
 /** 安装方向修正（硬件级）：只在接线/机械方向整体反了时才改；日常反转请用运行期参数 rudinv */
 #define APP_GYRO_YAW_SIGN           (-1.0f)
 #define APP_ACCEL_ROLL_SIGN         (+1.0f)
 #define APP_ACCEL_PITCH_SIGN        (+1.0f)
+
+/* ---- 卡尔曼融合默认参数（单位都是"度"，已由经典弧度值换算而来） ---- */
+/** 融合模式默认：0=只用互补滤波，1=自动（≥2 个传感器才用卡尔曼），2=强制卡尔曼 */
+#define APP_DEFAULT_FUSE_MODE       (1U)
+/** 过程噪声 Q_angle（deg²/s）：越大越信任加速度计 */
+#define APP_DEFAULT_KF_Q_ANGLE      (3.0f)
+/** 陀螺零偏过程噪声 Q_bias（deg²/s³）：越大允许零偏漂移越快 */
+#define APP_DEFAULT_KF_Q_BIAS       (10.0f)
+/** 测量噪声 R（deg²）：越大越信任陀螺；多传感器时实际用 R/活跃数 */
+#define APP_DEFAULT_KF_R            (80.0f)
+
 /**
  * 舵机方向的**硬件级**修正：一般为 +1.0f。
  * 日常使用请用运行期参数 `rudinv`（0=正常 / 1=反转），它可通过串口/地面站/参数表修改并掉电保存，

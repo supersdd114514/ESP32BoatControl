@@ -33,6 +33,7 @@
 #include "app_config.h"
 #include "attitude.h"
 #include "ble_link.h"
+#include "imu.h"
 #include "link.h"
 #include "net_link.h"
 #include "params.h"
@@ -90,7 +91,8 @@ int TELEM_BuildTLM(char *buf, size_t size)
                     "$TLM,proto=%u,up=%lu,st=%u,arm=%u,imu=%u,rc=%u,"
                     "thr=%u,rud=%u,othr=%u,orud=%u,"
                     "gz=%ld,yaw=%ld,pid=%ld,roll=%ld,pit=%ld,sp=%ld,"
-                    "mode=%u,rssi=%d,tcp=%u,ble=%u,heap=%lu,loop=%lu,fw=%s\r\n",
+                    "mode=%u,rssi=%d,tcp=%u,ble=%u,heap=%lu,loop=%lu,fw=%s,"
+                    "imus=%u,fuse=%u,kf=%u\r\n",
                     (unsigned)APP_TELEM_PROTO_VERSION,
                     (unsigned long)SYS_TIME_UptimeSeconds(),
                     (unsigned)st.state,
@@ -113,7 +115,76 @@ int TELEM_BuildTLM(char *buf, size_t size)
                     (unsigned)BLE_IsConnected(),
                     (unsigned long)(ESP.getFreeHeap() / 1024U),
                     (unsigned long)APP_GetLoopPeriodUs(),
-                    APP_FW_VERSION);
+                    APP_FW_VERSION,
+                    (unsigned)ATT_GetSensorCount(),
+                    (unsigned)ATT_GetFusionMode(),
+                    (unsigned)ATT_IsKalmanActive());
+}
+
+int TELEM_BuildIMU(char *buf, size_t size)
+{
+    uint8_t slots;
+    uint8_t active;
+    uint8_t index;
+    int len;
+    int written;
+
+    if ((buf == NULL) || (size == 0U))
+    {
+        return 0;
+    }
+
+    slots = IMU_GetSlotCount();
+    active = IMU_GetActiveCount();
+
+    len = snprintf(buf, size, "$IMU,n=%u,nf=%u,fuse=%u,kf=%u,sz=%u",
+                   (unsigned)active,
+                   (unsigned)((slots >= active) ? (slots - active) : 0U),
+                   (unsigned)ATT_GetFusionMode(),
+                   (unsigned)ATT_IsKalmanActive(),
+                   (unsigned)slots);
+    if (len <= 0)
+    {
+        return len;
+    }
+
+    for (index = 0U; index < slots; index++)
+    {
+        const imu_sensor_t *sensor = IMU_GetSensor(index);
+        char pin_text[8];
+
+        if (sensor == NULL)
+        {
+            continue;
+        }
+        if (sensor->bus == IMU_BUS_SPI)
+        {
+            (void)snprintf(pin_text, sizeof(pin_text), "%u", (unsigned)sensor->cs);
+        }
+        else
+        {
+            (void)snprintf(pin_text, sizeof(pin_text), "%x", (unsigned)sensor->addr);
+        }
+
+        written = snprintf(buf + len, size - (size_t)len, ",s%u=%s:%s:%s:%u",
+                           (unsigned)index,
+                           IMU_TypeName(sensor->type),
+                           IMU_BusName(sensor->bus),
+                           pin_text,
+                           (unsigned)(sensor->ok != 0U ? 1U : 0U));
+        if ((written <= 0) || ((size_t)written >= (size - (size_t)len)))
+        {
+            return len;
+        }
+        len += written;
+    }
+
+    written = snprintf(buf + len, size - (size_t)len, "\r\n");
+    if (written > 0)
+    {
+        len += written;
+    }
+    return len;
 }
 
 /* -------------------------------------------------------------------------- */

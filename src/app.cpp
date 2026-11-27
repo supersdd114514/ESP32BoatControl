@@ -32,6 +32,7 @@
 #include "app_config.h"
 #include "attitude.h"
 #include "ble_link.h"
+#include "imu.h"
 #include "link.h"
 #include "net_link.h"
 #include "param_store.h"
@@ -101,6 +102,11 @@ static uint32_t s_bench_last_cmd_ms;
 
 /* 命令行缓冲 */
 static char s_console_line[APP_UART_LINE_MAX];
+
+/* 前向声明：状态打印里会用到 IMU 明细，而明细函数定义在后面 */
+static void app_print_imu_frame(void);
+static void app_print_imu_detail(void);
+static void app_print_imu_one(uint8_t index);
 
 /* -------------------------------------------------------------------------- */
 /* 小工具                                                                      */
@@ -472,8 +478,11 @@ static void app_apply_params(void)
     PID_SetIntegralLimits(&s_angle_pid, p->angle_i_min_dps, p->angle_i_max_dps);
     PID_SetDerivativeCutoff(&s_angle_pid, p->angle_d_lpf_hz, APP_LOOP_DT_S);
 
-    /* ---- MPU6050 读数软件低通 + 陀螺死区 ---- */
+    /* ---- MPU6050/LSM6DS3 读数软件低通 + 陀螺死区 ---- */
     ATT_SetFilter(p->imu_lpf_hz, p->imu_deadzone_dps);
+
+    /* ---- 多 IMU 融合方式与卡尔曼参数 ---- */
+    ATT_SetFusion(p->fuse_mode, p->kf_q_angle, p->kf_q_bias, p->kf_r);
 
     if (pid_changed != 0U)
     {
@@ -892,6 +901,16 @@ static void app_print_help(void)
         " telem on|off          等价于 telem 20 / telem 0\r\n",
         " udpb on|off           UDP 广播遥测 (255.255.255.255:5766) 开关\r\n",
         "\r\n",
+        " imu                   传感器列表 + 融合状态, 返回 $IMU 帧\r\n",
+        " imu scan              重新探测 (I2C 扫描 + 两个 SPI 片选试探)\r\n",
+        " imu auto              清除手工配置, 回到自动探测\r\n",
+        " imu add i2c <addr> <type>  手工添加 I2C 传感器 (1~2 位按十六进制: 68/6a; 3 位按十进制: 106)\r\n",
+        " imu add spi <cs> <type>    手工添加 SPI 传感器 (cs 为 GPIO 号, 十进制)\r\n",
+        " imu del <index>       删除手工配置里的第 index 项\r\n",
+        " imu info <index>      查看某个传感器的原始值/零偏/错误数\r\n",
+        " fuse <0|1|2>          融合方式: 0=互补, 1=自动(>=2 用卡尔曼), 2=强制卡尔曼\r\n",
+        " kfqa/kfqb/kfr <v>     卡尔曼 Q_angle / Q_bias / R 参数\r\n",
+        "\r\n",
         " zero                  航向角清零(串级模式基准)\r\n",
         " cal                   重新校准陀螺零偏(必须静止/未解锁)\r\n",
         " bench on|off          台架调试(忽略接收机, 上位机直接控制)\r\n",
@@ -919,6 +938,11 @@ static void app_print_version(void)
     app_say("out   : throttle/GPIO" APP_STR(APP_PIN_OUT_THROTTLE) " rudder/GPIO"
             APP_STR(APP_PIN_OUT_RUDDER) " (LEDC 50Hz)\r\n");
     app_say("led   : GPIO" APP_STR(APP_PIN_LED) "   console: USB-UART0 115200 8N1\r\n");
+    app_say("imu   : i2c SDA=GPIO" APP_STR(APP_PIN_I2C_SDA) " SCL=GPIO" APP_STR(APP_PIN_I2C_SCL)
+            " | spi SCK=GPIO" APP_STR(APP_PIN_IMU_SCK) " MISO=GPIO" APP_STR(APP_PIN_IMU_MISO)
+            " MOSI=GPIO" APP_STR(APP_PIN_IMU_MOSI) " CS=GPIO" APP_STR(APP_PIN_IMU_CS0)
+            "/" APP_STR(APP_PIN_IMU_CS1) "\r\n");
+    app_say("imu   : mpu6050/mpu6500/mpu9250/lsm6ds3/lsm6ds3trc, fuse=0/1/2 (auto kalman >=2)\r\n");
     LINK_Printf("net   : tcp=%u udp=%u ble=%s\r\n", (unsigned)APP_NET_TCP_PORT,
                 (unsigned)APP_NET_UDP_PORT, APP_BLE_DEVICE_NAME);
     LINK_Printf("proto=%u tlm=%u (ASCII cmd + $HB/$TLM, plug-and-tune)\r\n",
@@ -994,6 +1018,15 @@ static void app_print_status(void)
                    BLE_StateName(), (unsigned long)(ESP.getFreeHeap() / 1024U),
                    (unsigned long)LINK_TxLines(), (unsigned long)LINK_RxLines());
     app_say(text);
+
+    (void)snprintf(text, sizeof(text), "imu: n=%u fuse=%u kf=%u manual=%u err=%lu\r\n",
+                   (unsigned)ATT_GetSensorCount(),
+                   (unsigned)ATT_GetFusionMode(),
+                   (unsigned)ATT_IsKalmanActive(),
+                   (unsigned)IMU_GetManualCount(),
+                   (unsigned long)IMU_GetTotalErrors());
+    app_say(text);
+    app_print_imu_detail();
 }
 
 /** $NET 帧：模式,IP,端口,客户端数,RSSI,BLE开关,BLE连接,SSID（SSID 放最后，避免逗号歧义） */
@@ -1011,6 +1044,200 @@ static void app_print_net(void)
                 NET_GetSsid());
 
     app_say("OK net\r\n");
+}
+
+/**
+ * @brief 解析 I2C 7 位地址
+ *
+ * 书写习惯：I2C 地址大家都写十六进制（0x68、68、6a）。所以规则是：
+ *   - 带 0x/0X 前缀  → 十六进制（0x6a）
+ *   - 一到两位        → **十六进制**（"68" = 0x68，"6a" = 0x6A）
+ *   - 三位及以上      → 十进制（"106" = 0x6A，方便用十进制口算的场合）
+ * 这样 `imu add i2c 68 mpu6050` 和 `imu add i2c 0x68 mpu6050` 是同一个意思，
+ * 不会像"一律按 C 字面量解析"那样把 68 当成十进制 68（=0x44，地址完全错）。
+ */
+static uint8_t app_parse_i2c_addr(const char *text, uint8_t *value)
+{
+    char *end = NULL;
+    unsigned long parsed;
+    size_t len;
+
+    if ((text == NULL) || (value == NULL))
+    {
+        return 0U;
+    }
+    len = strlen(text);
+    if (len == 0U)
+    {
+        return 0U;
+    }
+
+    if ((text[0] == '0') && ((text[1] == 'x') || (text[1] == 'X')))
+    {
+        parsed = strtoul(text + 2, &end, 16);
+        if ((end == (text + 2)) || (*end != '\0'))
+        {
+            return 0U;
+        }
+    }
+    else if (len <= 2U)
+    {
+        parsed = strtoul(text, &end, 16);
+        if ((end == text) || (*end != '\0'))
+        {
+            return 0U;
+        }
+    }
+    else
+    {
+        parsed = strtoul(text, &end, 10);
+        if ((end == text) || (*end != '\0'))
+        {
+            return 0U;
+        }
+    }
+
+    if (parsed > 0x7FUL)
+    {
+        return 0U;
+    }
+    *value = (uint8_t)parsed;
+    return 1U;
+}
+
+/** 解析 GPIO 号（十进制，支持 0x 前缀） */
+static uint8_t app_parse_gpio(const char *text, uint8_t *value)
+{
+    char *end = NULL;
+    unsigned long parsed;
+    int base = 10;
+
+    if ((text == NULL) || (value == NULL))
+    {
+        return 0U;
+    }
+    if ((text[0] == '0') && ((text[1] == 'x') || (text[1] == 'X')))
+    {
+        base = 16;
+        text += 2;
+    }
+
+    parsed = strtoul(text, &end, base);
+    if ((end == text) || (*end != '\0'))
+    {
+        return 0U;
+    }
+    if (parsed > 39UL)
+    {
+        return 0U;
+    }
+    *value = (uint8_t)parsed;
+    return 1U;
+}
+
+/** 发送 $IMU 帧（不含 OK，调用者按命令补） */
+static void app_print_imu_frame(void)
+{
+    char frame[APP_TX_FRAME_MAX];
+
+    if (TELEM_BuildIMU(frame, sizeof(frame)) > 0)
+    {
+        app_say(frame);
+    }
+}
+
+/** 打印传感器明细（人读，`imu` / `imu info` 用） */
+static void app_print_imu_detail(void)
+{
+    uint8_t slots = IMU_GetSlotCount();
+    uint8_t index;
+
+    if (slots == 0U)
+    {
+        app_say("  imu: none detected (send 'imu scan' or 'imu add ...')\r\n");
+        return;
+    }
+
+    for (index = 0U; index < slots; index++)
+    {
+        const imu_sensor_t *sensor = IMU_GetSensor(index);
+        char text[112];
+        char pin_text[8];
+
+        if (sensor == NULL)
+        {
+            continue;
+        }
+        if (sensor->bus == IMU_BUS_SPI)
+        {
+            (void)snprintf(pin_text, sizeof(pin_text), "%u", (unsigned)sensor->cs);
+        }
+        else
+        {
+            (void)snprintf(pin_text, sizeof(pin_text), "0x%02x", (unsigned)sensor->addr);
+        }
+
+        (void)snprintf(text, sizeof(text),
+                       "  imu[%u] %-10s %s:%s %s err=%lu gz=%ldmdps\r\n",
+                       (unsigned)index,
+                       IMU_TypeName(sensor->type),
+                       IMU_BusName(sensor->bus),
+                       pin_text,
+                       (sensor->present != 0U) ? ((sensor->ok != 0U) ? "ok" : "read-fail") : "absent",
+                       (unsigned long)sensor->errors,
+                       (long)(sensor->gyro_dps[2] * 10.0f));
+        app_say(text);
+    }
+}
+
+/** 打印某个传感器的详细状态（`imu info <i>`） */
+static void app_print_imu_one(uint8_t index)
+{
+    const imu_sensor_t *sensor = IMU_GetSensor(index);
+    char text[128];
+    char pin_text[8];
+    char v1[16];
+    char v2[16];
+    char v3[16];
+
+    if (sensor == NULL)
+    {
+        app_say("ERR imu: index out of range\r\n");
+        return;
+    }
+    if (sensor->bus == IMU_BUS_SPI)
+    {
+        (void)snprintf(pin_text, sizeof(pin_text), "%u", (unsigned)sensor->cs);
+    }
+    else
+    {
+        (void)snprintf(pin_text, sizeof(pin_text), "0x%02x", (unsigned)sensor->addr);
+    }
+
+    /* 明细先发、OK 最后发：上位机的 request() 在遇到 OK/ERR 时收尾，
+     * 这样 `imu info <i>` 的 3 行数据能完整落在同一次应答里 */
+    app_format_float(v1, (uint16_t)sizeof(v1), sensor->gyro_dps[0], 2);
+    app_format_float(v2, (uint16_t)sizeof(v2), sensor->gyro_dps[1], 2);
+    app_format_float(v3, (uint16_t)sizeof(v3), sensor->gyro_dps[2], 2);
+    (void)snprintf(text, sizeof(text), "  gyro(dps)=%s,%s,%s\r\n", v1, v2, v3);
+    app_say(text);
+
+    app_format_float(v1, (uint16_t)sizeof(v1), sensor->accel_g[0], 3);
+    app_format_float(v2, (uint16_t)sizeof(v2), sensor->accel_g[1], 3);
+    app_format_float(v3, (uint16_t)sizeof(v3), sensor->accel_g[2], 3);
+    (void)snprintf(text, sizeof(text), "  accel(g)=%s,%s,%s\r\n", v1, v2, v3);
+    app_say(text);
+
+    app_format_float(v1, (uint16_t)sizeof(v1), sensor->bias_dps[0], 2);
+    app_format_float(v2, (uint16_t)sizeof(v2), sensor->bias_dps[1], 2);
+    app_format_float(v3, (uint16_t)sizeof(v3), sensor->bias_dps[2], 2);
+    (void)snprintf(text, sizeof(text), "  bias(dps)=%s,%s,%s\r\n", v1, v2, v3);
+    app_say(text);
+
+    LINK_Printf("OK imu[%u] type=%s bus=%s pin=%s present=%u ok=%u err=%lu\r\n",
+                (unsigned)index, IMU_TypeName(sensor->type), IMU_BusName(sensor->bus),
+                pin_text, (unsigned)sensor->present, (unsigned)sensor->ok,
+                (unsigned long)sensor->errors);
 }
 
 static void app_print_dump(void)
@@ -1271,6 +1498,145 @@ static void app_console_handle(char *line)
         {
             app_say(frame);
         }
+        return;
+    }
+    if (strcmp(tokens[0], "imu") == 0)
+    {
+        /* 会改动传感器表/配置的子命令必须在未解锁时执行：
+         * 重新扫描会让控制环连续几拍拿不到新数据（try-lock 跳过），
+         * 解锁状态下做这件事等于让船"盲飞"几十毫秒，和 cal 一样要求先 stop。 */
+        if ((count >= 2U) &&
+            ((strcmp(tokens[1], "scan") == 0) || (strcmp(tokens[1], "auto") == 0) ||
+             (strcmp(tokens[1], "add") == 0) || (strcmp(tokens[1], "del") == 0)))
+        {
+            if (s_status.armed != 0U)
+            {
+                app_say("ERR imu: disarm first (stop) before changing sensors\r\n");
+                return;
+            }
+        }
+
+        if (count < 2U)
+        {
+            app_print_imu_frame();
+            app_print_imu_detail();
+            LINK_Printf("OK imu (fuse=%u kf=%u manual=%u)\r\n",
+                        (unsigned)ATT_GetFusionMode(), (unsigned)ATT_IsKalmanActive(),
+                        (unsigned)IMU_GetManualCount());
+            return;
+        }
+        if (strcmp(tokens[1], "scan") == 0)
+        {
+            (void)IMU_Scan();
+            app_print_imu_frame();
+            app_print_imu_detail();
+            app_say("OK imu scan\r\n");
+            return;
+        }
+        if (strcmp(tokens[1], "auto") == 0)
+        {
+            IMU_ClearManual();
+            app_print_imu_frame();
+            app_print_imu_detail();
+            app_say("OK imu auto\r\n");
+            return;
+        }
+        if (strcmp(tokens[1], "add") == 0)
+        {
+            imu_bus_t bus;
+            uint8_t pin = 0U;
+            imu_type_t type;
+
+            if (count < 5U)
+            {
+                app_say("ERR imu: usage 'imu add i2c|spi <addr|cs> <type>'\r\n");
+                return;
+            }
+            if (strcmp(tokens[2], "i2c") == 0)
+            {
+                bus = IMU_BUS_I2C;
+            }
+            else if (strcmp(tokens[2], "spi") == 0)
+            {
+                bus = IMU_BUS_SPI;
+            }
+            else
+            {
+                app_say("ERR imu: bus must be i2c|spi\r\n");
+                return;
+            }
+            if (bus == IMU_BUS_I2C)
+            {
+                if (app_parse_i2c_addr(tokens[3], &pin) == 0U)
+                {
+                    app_say("ERR imu: bad i2c address (try 0x6a / 6a / 106)\r\n");
+                    return;
+                }
+            }
+            else
+            {
+                if (app_parse_gpio(tokens[3], &pin) == 0U)
+                {
+                    app_say("ERR imu: bad cs gpio\r\n");
+                    return;
+                }
+                /* 这几个脚做 CS 会出事：6~11 是 SPI Flash，1/3 是串口，34~39 只能输入 */
+                if (((pin >= 6U) && (pin <= 11U)) || (pin <= 3U) || (pin >= 34U))
+                {
+                    app_say("ERR imu: cs gpio not usable (avoid 0-3, 6-11, 34-39)\r\n");
+                    return;
+                }
+            }
+            type = IMU_TypeFromName(tokens[4]);
+            if (type == IMU_TYPE_NONE)
+            {
+                app_say("ERR imu: unknown type (mpu6050|mpu6500|mpu9250|lsm6ds3|lsm6ds3trc)\r\n");
+                return;
+            }
+            if (IMU_AddManual(bus, pin, type) == 0U)
+            {
+                app_say("ERR imu: table full\r\n");
+                return;
+            }
+            app_print_imu_frame();
+            app_print_imu_detail();
+            app_say("OK imu add\r\n");
+            return;
+        }
+        if (strcmp(tokens[1], "del") == 0)
+        {
+            uint8_t index;
+
+            if (count < 3U)
+            {
+                app_say("ERR imu: usage 'imu del <index>'\r\n");
+                return;
+            }
+            index = (uint8_t)atoi(tokens[2]);
+            if (IMU_RemoveManual(index) == 0U)
+            {
+                app_say("ERR imu: index out of range\r\n");
+                return;
+            }
+            app_print_imu_frame();
+            app_print_imu_detail();
+            app_say("OK imu del\r\n");
+            return;
+        }
+        if (strcmp(tokens[1], "info") == 0)
+        {
+            uint8_t index;
+
+            if (count < 3U)
+            {
+                app_say("ERR imu: usage 'imu info <index>'\r\n");
+                return;
+            }
+            index = (uint8_t)atoi(tokens[2]);
+            app_print_imu_one(index);
+            return;
+        }
+        app_say("ERR imu: usage 'imu [scan|auto|add|del|info]'\r\n");
         return;
     }
     if (strcmp(tokens[0], "net") == 0)
@@ -1540,12 +1906,16 @@ void APP_Init(void)
         {
             app_say("params: defaults (no valid param blob in nvs)\r\n");
         }
-        LINK_Printf("fw=%s params=%u\r\n", APP_FW_VERSION, (unsigned)PARAM_Count());
+        LINK_Printf("fw=%s params=%u imu=%u (fuse=%u kf=%u)\r\n", APP_FW_VERSION,
+                    (unsigned)PARAM_Count(), (unsigned)ATT_GetSensorCount(),
+                    (unsigned)ATT_GetFusionMode(), (unsigned)ATT_IsKalmanActive());
+        app_print_imu_detail();
         app_set_state(APP_STATE_WAIT_ARM);
     }
     else
     {
-        app_say("\r\nERR: MPU6050 not found, check I2C wiring (GPIO21=SDA, GPIO22=SCL)\r\n");
+        app_say("\r\nERR: no IMU detected. i2c: SDA=GPIO21 SCL=GPIO22; spi: SCK=18 MISO=19 "
+                "MOSI=23 CS=4/13. Use 'imu scan' or 'imu add ...'\r\n");
         app_set_state(APP_STATE_SENSOR_FAULT);
     }
 

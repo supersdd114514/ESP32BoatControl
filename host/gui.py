@@ -11,8 +11,15 @@ gui.py — ESP32BoatControl 上位机「前端」（tkinter，零额外依赖）
 * 顶部  链路：链路类型（串口 / WiFi(TCP) / BLE / UDP 仅监听）+ 对应地址输入、
         连接按钮、调参模式状态
 * 左侧  参数：控制模式、内环/外环 PID、控制律、接收机/执行器标定、安全参数
-* 右侧  实时状态、遥测（$TLM）、角速度/航向/姿态曲线、台架调试
+* 右侧  实时状态、遥测（$TLM）、角速度/航向/姿态曲线、IMU 管理、台架调试
 * 底部  操作按钮与收发日志
+
+多 IMU（带 `$IMU` 帧的固件）
+--------------------
+右侧「IMU」分组管理多传感器与融合方式：列表来自 `$IMU` 帧，支持重新扫描、
+自动检测、手工添加（i2c/spi + 地址/CS + 型号）、删除，以及融合方式下拉
+（写参数 `fuse`）。遥测分组额外显示「IMU 数量 / 融合方式」，数据来自 `$TLM`
+的 `imus/fuse/kf`。所有操作都在后台线程里发命令，主循环只负责重画。
 
 说明：设备是"即插即调"——本界面连上后会自动周期发心跳(hb)进入并保持调参模式；
 界面关掉/拔线超过 1s，设备自动退出调参模式并把输出收回安全态。
@@ -33,6 +40,9 @@ from tkinter import filedialog, messagebox, scrolledtext, ttk
 from boatlink import (
     DEFAULT_TCP_PORT,
     DEFAULT_UDP_PORT,
+    FUSE_MODE_SHORT,
+    IMU_BUSES,
+    IMU_TYPES,
     LINK_KIND_NAMES,
     MODE_NAMES,
     STATE_NAMES,
@@ -40,6 +50,8 @@ from boatlink import (
     DeviceState,
     LinkError,
     TelemetryRecorder,
+    imu_sensor_text,
+    normalize_imu_pin,
     parse_host_port,
 )
 
@@ -104,6 +116,15 @@ LINK_KIND_CHOICES = [
 LINK_KIND_BY_LABEL = {label: key for label, key in LINK_KIND_CHOICES}
 LINK_KIND_LABEL_BY_KEY = {key: label for label, key in LINK_KIND_CHOICES}
 
+#: 融合方式下拉：(显示文字, 参数 fuse 的取值)。文字与协议文档第 8 节一致
+FUSE_CHOICES = [
+    ("0 互补滤波", 0),
+    ("1 自动(≥2 用卡尔曼)", 1),
+    ("2 强制卡尔曼", 2),
+]
+FUSE_VALUE_BY_LABEL = {label: value for label, value in FUSE_CHOICES}
+FUSE_LABEL_BY_VALUE = {value: label for label, value in FUSE_CHOICES}
+
 #: 曲线窗口与量程
 PLOT_WINDOW_S = 10.0
 PLOT_GYRO_LIMIT = 300.0
@@ -120,8 +141,10 @@ class TuneApp:
     def __init__(self, root: tk.Tk, link: BoatLink | None = None) -> None:
         self.root = root
         self.root.title("ESP32BoatControl 气垫船调参上位机")
-        self.root.geometry("1220x800")
-        self.root.minsize(1000, 660)
+        # 右栏多了「IMU」分组后内容 taller：900 的高度刚好放下 实时状态/遥测/曲线+IMU/台架，
+        # 不留滚动条（右栏没有滚动容器，靠窗口高度保证不裁切）。
+        self.root.geometry("1240x900")
+        self.root.minsize(1040, 720)
 
         self._state_q: "queue.Queue[DeviceState]" = queue.Queue()
         self._log_q: "queue.Queue[str]" = queue.Queue()
@@ -152,6 +175,9 @@ class TuneApp:
         # 连上 3s 还没见到 $TLM 时提示一次"怎么开遥测"（串口默认不订阅周期推送）
         self._connected_at = 0.0
         self._telem_hint_done = False
+        # IMU 分组：下拉/输入框的变量在 _build_imu_panel 里创建，这里只放状态
+        self._imu_loaded = False          # 是否已经成功读过一次 $IMU
+        self._imu_fuse_suppress = False   # 程序化改下拉时别触发 set_param
 
         self._build_ui()
         self._refresh_ports()
@@ -348,9 +374,14 @@ class TuneApp:
         # 遥测（$TLM 扩展帧）
         self._build_telemetry_panel(outer)
 
-        # 曲线
-        plot_frame = ttk.LabelFrame(outer, text="角速度 / 航向 / 姿态（最近 10s）")
-        plot_frame.pack(fill=tk.BOTH, expand=True, padx=2, pady=4)
+        # 曲线 + IMU 分组左右并排：曲线吃掉剩余宽度，IMU 列表宽度稳定。
+        # 为什么并排而不是上下堆：右栏纵向已经有 实时状态 / 遥测 / 台架 三块，
+        # 再往下塞一个 IMU 分组会把窗口撑高（右栏没有滚动容器），横向反而有富余。
+        middle = ttk.Frame(outer)
+        middle.pack(fill=tk.BOTH, expand=True, padx=2, pady=4)
+
+        plot_frame = ttk.LabelFrame(middle, text="角速度 / 航向 / 姿态（最近 10s）")
+        plot_frame.pack(side=tk.LEFT, fill=tk.BOTH, expand=True, padx=(0, 4))
         self.plot = tk.Canvas(plot_frame, height=150, background="#101418", highlightthickness=0)
         self.plot.pack(fill=tk.BOTH, expand=True, padx=4, pady=(4, 0))
         plot_bar = ttk.Frame(plot_frame)
@@ -359,6 +390,8 @@ class TuneApp:
         self.btn_plot_pause.pack(side=tk.RIGHT)
         ttk.Label(plot_bar, text="蓝=角速度  橙=航向  绿=roll  紫=pitch",
                   foreground="#666").pack(side=tk.LEFT)
+
+        self._build_imu_panel(middle)
 
         # 台架调试
         bench_frame = ttk.LabelFrame(outer, text="台架调试（会绕过接收机和 PID，拆桨后再用！）")
@@ -403,17 +436,22 @@ class TuneApp:
             ("clients", "TCP 客户端"), ("ble", "BLE"),
             ("fw", "固件版本"), ("mode", "控制模式"),
             ("att", "roll / pitch"), ("sp", "目标角速度"),
+            # 多 IMU：来自 $TLM 末尾的 imus/fuse/kf（旧固件没有这三个 key 时显示 "—"）
+            ("imu_count", "IMU 数量"), ("fuse", "融合方式"),
         ]
         for index, (key, label) in enumerate(fields):
-            row, col = divmod(index, 2)  # 每行两组，共 5 行
+            row, col = divmod(index, 2)  # 每行两组，字段数变了自动多一行
             ttk.Label(frame, text=label + ":").grid(row=row, column=col * 2, sticky="e", padx=(10, 2), pady=2)
             var = tk.StringVar(value="—")
             ttk.Label(frame, textvariable=var, width=18, anchor="w").grid(
                 row=row, column=col * 2 + 1, sticky="w", padx=(0, 10), pady=2)
             self.telem_vars[key] = var
 
+        # 控制行必须跟在字段行后面：写死 row=5/6 会在字段增减时压住数据行
+        base_row = (len(fields) + 1) // 2
+
         ctrl1 = ttk.Frame(frame)
-        ctrl1.grid(row=5, column=0, columnspan=4, sticky="we", padx=6, pady=(6, 2))
+        ctrl1.grid(row=base_row, column=0, columnspan=4, sticky="we", padx=6, pady=(6, 2))
         ttk.Label(ctrl1, text="遥测频率 (Hz):").pack(side=tk.LEFT)
         self.telem_hz_spin = ttk.Spinbox(
             ctrl1, from_=1, to=50, width=5, textvariable=self.telem_hz_var,
@@ -424,10 +462,79 @@ class TuneApp:
                         command=self._on_udpb_toggle).pack(side=tk.LEFT)
 
         ctrl2 = ttk.Frame(frame)
-        ctrl2.grid(row=6, column=0, columnspan=4, sticky="we", padx=6, pady=(0, 4))
+        ctrl2.grid(row=base_row + 1, column=0, columnspan=4, sticky="we", padx=6, pady=(0, 4))
         ttk.Button(ctrl2, text="WiFi 配置…", command=self._on_wifi_dialog).pack(side=tk.LEFT)
         self.btn_record = ttk.Button(ctrl2, text="记录遥测", command=self._on_toggle_record)
         self.btn_record.pack(side=tk.LEFT, padx=6)
+
+    def _build_imu_panel(self, parent: ttk.Frame) -> None:
+        """「IMU」分组：槽位列表 + 重新扫描/自动检测/删除 + 手工添加 + 融合方式。
+
+        数据来源是 `$IMU` 帧（`link.imu`），不是 `$TLM` 的摘要：摘要只有数量，
+        而这里要显示每个槽位的型号/总线/地址与好坏。命令都在后台线程里发，
+        结果通过 `root.after(0, ...)` 回到主线程刷新控件（tkinter 非线程安全）。
+        """
+        frame = ttk.LabelFrame(parent, text="IMU（多传感器 / 融合）")
+        frame.pack(side=tk.RIGHT, fill=tk.BOTH, padx=(4, 0))
+
+        list_frame = ttk.Frame(frame)
+        list_frame.pack(fill=tk.BOTH, expand=True, padx=6, pady=(6, 2))
+        self.imu_list = tk.Listbox(
+            list_frame, height=5, width=34, exportselection=False,
+            activestyle="none", font=("Consolas", 10),
+        )
+        imu_scroll = ttk.Scrollbar(list_frame, orient=tk.VERTICAL, command=self.imu_list.yview)
+        self.imu_list.configure(yscrollcommand=imu_scroll.set)
+        self.imu_list.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+        imu_scroll.pack(side=tk.RIGHT, fill=tk.Y)
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill=tk.X, padx=6, pady=2)
+        self.btn_imu_scan = ttk.Button(buttons, text="重新扫描", command=self._on_imu_scan)
+        self.btn_imu_scan.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
+        self.btn_imu_auto = ttk.Button(buttons, text="自动检测", command=self._on_imu_auto)
+        self.btn_imu_auto.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
+        self.btn_imu_del = ttk.Button(buttons, text="删除选中", command=self._on_imu_del)
+        self.btn_imu_del.pack(side=tk.LEFT, expand=True, fill=tk.X, padx=2)
+
+        add_row = ttk.Frame(frame)
+        add_row.pack(fill=tk.X, padx=6, pady=(4, 2))
+        ttk.Label(add_row, text="添加:").pack(side=tk.LEFT)
+        self.imu_bus_var = tk.StringVar(value=IMU_BUSES[0])
+        self.imu_bus_box = ttk.Combobox(
+            add_row, textvariable=self.imu_bus_var, width=5, state="readonly",
+            values=list(IMU_BUSES),
+        )
+        self.imu_bus_box.pack(side=tk.LEFT, padx=2)
+        self.imu_pin_var = tk.StringVar(value="68")
+        self.imu_pin_entry = ttk.Entry(add_row, textvariable=self.imu_pin_var, width=6)
+        self.imu_pin_entry.pack(side=tk.LEFT, padx=2)
+        self.imu_type_var = tk.StringVar(value=IMU_TYPES[0])
+        self.imu_type_box = ttk.Combobox(
+            add_row, textvariable=self.imu_type_var, width=11, state="readonly",
+            values=list(IMU_TYPES),
+        )
+        self.imu_type_box.pack(side=tk.LEFT, padx=2)
+        self.btn_imu_add = ttk.Button(add_row, text="添加", width=5, command=self._on_imu_add)
+        self.btn_imu_add.pack(side=tk.LEFT, padx=2)
+
+        fuse_row = ttk.Frame(frame)
+        fuse_row.pack(fill=tk.X, padx=6, pady=(4, 0))
+        ttk.Label(fuse_row, text="融合方式:").pack(side=tk.LEFT)
+        self.imu_fuse_var = tk.StringVar(value=FUSE_LABEL_BY_VALUE[1])
+        self.imu_fuse_box = ttk.Combobox(
+            fuse_row, textvariable=self.imu_fuse_var, width=19, state="readonly",
+            values=[label for label, _value in FUSE_CHOICES],
+        )
+        self.imu_fuse_box.pack(side=tk.LEFT, padx=4)
+        self.imu_fuse_box.bind("<<ComboboxSelected>>", lambda _e: self._on_imu_fuse_changed())
+
+        self.imu_status_var = tk.StringVar(value="未连接：先连接设备再管理 IMU")
+        ttk.Label(frame, textvariable=self.imu_status_var, foreground="#555").pack(
+            anchor="w", padx=8, pady=(2, 6))
+
+        # 没有链路时一律禁用：与「连接」按钮的状态联动，见 _set_connected_ui
+        self._set_imu_widgets(False)
 
     # ---------------------------------------------------------------- 底栏
     def _build_bottom_bar(self) -> None:
@@ -502,8 +609,15 @@ class TuneApp:
             self.root.after(0, lambda: self._apply_params_to_ui(params))
             self.root.after(0, self._refresh_device_label)
             self.root.after(0, lambda: self._log(f"握手完成: proto={self.link.proto}, fw={self.link.firmware}"))
+            # 多 IMU：握手完顺带读一次传感器列表（旧固件没有 imu 命令，失败不影响其它功能）
+            try:
+                self.link.imu_info()
+                self.root.after(0, lambda: self._apply_imu_state("IMU 状态已读取"))
+            except Exception as exc:  # noqa: BLE001
+                self.root.after(
+                    0, lambda e=exc: self._log(f"IMU 状态读取失败（固件可能还不支持多 IMU）: {e}"))
         except Exception as exc:  # noqa: BLE001
-            self.root.after(0, lambda: self._log(f"握手失败: {exc}"))
+            self.root.after(0, lambda e=exc: self._log(f"握手失败: {e}"))
 
     def _set_connected_ui(self, connected: bool) -> None:
         self.btn_connect.configure(text="断开" if connected else "连接")
@@ -512,6 +626,8 @@ class TuneApp:
         entry_state = tk.DISABLED if connected else tk.NORMAL
         for entry in (self.tcp_entry, self.ble_entry, self.udp_entry):
             entry.configure(state=entry_state)
+        # IMU 操作要发命令：未连接或 UDP 只读链路都禁用（和 _require_link 的判定一致）
+        self._set_imu_widgets(connected and not self.link.readonly)
         if not connected:
             self.var_link.set("未连接")
             self.var_device.set("")
@@ -519,6 +635,10 @@ class TuneApp:
             self.bench_var.set(False)
             self._bench_on = False
             self._set_bench_widgets(False)
+            # 断开后旧的传感器列表没有意义，清掉避免误以为还在线
+            self._imu_loaded = False
+            self.imu_list.delete(0, tk.END)
+            self.imu_status_var.set("未连接：先连接设备再管理 IMU")
 
     # ================================================================== 轮询
     def _poll(self) -> None:
@@ -642,11 +762,14 @@ class TuneApp:
         self.state_vars["pid"].set(f"{state.pid_us} us")
         self.state_vars["uptime"].set(f"{state.uptime_s} s")
         self._update_telemetry_labels(state)
+        # $TLM 每周期都刷新 imus/fuse/kf，所以 IMU 的"当前生效"状态行也在这里跟着走
+        self._update_imu_status()
 
     def _update_telemetry_labels(self, state: DeviceState) -> None:
         """把 $TLM 字段写到遥测面板；只收到 $HB 时全部显示 "—"。"""
         if not state.has_tlm:
-            for key in ("loop", "heap", "rssi", "clients", "ble", "fw", "mode", "att", "sp"):
+            for key in ("loop", "heap", "rssi", "clients", "ble", "fw", "mode", "att", "sp",
+                        "imu_count", "fuse"):
                 self.telem_vars[key].set("—")
             return
         self.telem_vars["loop"].set(f"{state.loop_us} µs")
@@ -661,6 +784,10 @@ class TuneApp:
         )
         self.telem_vars["att"].set(f"{state.roll_deg:+.1f}° / {state.pitch_deg:+.1f}°")
         self.telem_vars["sp"].set(f"{state.rate_setpoint_dps:+.1f} dps")
+        # 多 IMU：数量直接给个数；融合方式把"参数模式"和"本周期实际用没用卡尔曼"都显示出来
+        self.telem_vars["imu_count"].set(f"{state.imu_count} 个")
+        fuse_name = FUSE_MODE_SHORT.get(state.fuse_mode, f"?{state.fuse_mode}")
+        self.telem_vars["fuse"].set(fuse_name + ("（卡尔曼）" if state.kf_active else "（互补）"))
 
     def _draw_plot(self) -> None:
         canvas = self.plot
@@ -731,6 +858,9 @@ class TuneApp:
         self._rudinv_suppress = True
         self.rudinv_var.set(bool(int(params.get("rudinv", 0) or 0)))
         self._rudinv_suppress = False
+
+        # 融合方式下拉跟着参数 fuse 走（0/1/2；假若不认识就退回自动）
+        self._sync_imu_fuse_from_cache()
 
         # 遥测频率输入框跟着设备参数走（夹在 1..50，0 表示关闭）
         if "telemhz" in params:
@@ -1041,6 +1171,200 @@ class TuneApp:
                 except Exception:
                     pass
             self.root.after(0, report)
+
+    # ============================================================== IMU 管理
+    #
+    # 线程约定（与 _read_params_worker 等完全一致）：
+    #   按钮回调只在主线程里读控件 / 起线程；
+    #   后台线程只做"发命令 + 等应答"，碰界面的部分统统 root.after(0, ...)。
+    # 这样慢链路（BLE 一次命令几百 ms）也不会把 tkinter 主循环卡住。
+    def _set_imu_widgets(self, enabled: bool) -> None:
+        """按链路状态启用/禁用 IMU 操作控件（UDP 只读链路也按禁用处理）。"""
+        state = tk.NORMAL if enabled else tk.DISABLED
+        for button in (self.btn_imu_scan, self.btn_imu_auto, self.btn_imu_del, self.btn_imu_add):
+            button.configure(state=state)
+        combo_state = "readonly" if enabled else tk.DISABLED
+        for combo in (self.imu_bus_box, self.imu_type_box, self.imu_fuse_box):
+            combo.configure(state=combo_state)
+        self.imu_pin_entry.configure(state=state)
+        if not enabled:
+            self.imu_status_var.set("未连接：先连接设备再管理 IMU")
+
+    def _refresh_imu_list(self) -> None:
+        """把 link.imu 里的槽位重画到列表（主线程调用）。"""
+        sensors = list(self.link.imu.get("sensors", []) or [])
+        self.imu_list.delete(0, tk.END)
+        for position, sensor in enumerate(sensors):
+            try:
+                index = int(sensor.get("index", position))
+            except (TypeError, ValueError):
+                index = position
+            self.imu_list.insert(tk.END, imu_sensor_text(index, sensor))
+            if not int(sensor.get("ok", 0) or 0):
+                # 读不到的槽位标红：排障时一眼能看出是哪一路掉了
+                self.imu_list.itemconfig(tk.END, foreground="#a33")
+        self._update_imu_status()
+
+    def _update_imu_status(self) -> None:
+        """融合状态那一行："当前生效：卡尔曼（2 个传感器）"。
+
+        为什么优先用 `device_state`（$TLM）而不是 `link.imu`：`fuse` 改完要等
+        固件下一个控制周期才真正切换 kf，$TLM 每周期刷新最新事实；而 `$IMU`
+        只在命令应答时发，拿它当实时状态会滞后。没有 $TLM 时才退回 $IMU。
+        """
+        if not self.link.connected:
+            self.imu_status_var.set("未连接：先连接设备再管理 IMU")
+            return
+        state = self.device_state
+        # $TLM 里有 imus/kf（或活跃数 >0）才算"设备上报了 IMU 信息"；老固件的
+        # $TLM 没有这两个 key，此时 imu_count 会一直是默认 0，不能拿它当事实，
+        # 否则会显示成"0 个传感器"误导用户。
+        tlm_has_imu = bool(
+            state is not None and state.has_tlm
+            and (state.imu_count > 0 or state.kf_active)
+        )
+        if not self._imu_loaded and not tlm_has_imu:
+            self.imu_status_var.set("当前生效：—（设备未上报 IMU 信息）")
+            return
+        if tlm_has_imu:
+            count = int(state.imu_count)
+            kf = bool(state.kf_active)
+        else:
+            count = int(self.link.imu.get("n", 0) or 0)
+            kf = bool(int(self.link.imu.get("kf", 0) or 0))
+        self.imu_status_var.set(f"当前生效：{'卡尔曼' if kf else '互补滤波'}（{count} 个传感器）")
+
+    def _apply_imu_state(self, message: str = "") -> None:
+        """一条 imu 命令成功后（主线程）：刷新列表 + 状态行 + 日志。"""
+        self._imu_loaded = True
+        self._refresh_imu_list()
+        if message:
+            self._log(message)
+
+    def _sync_imu_fuse_from_cache(self) -> None:
+        """把 param_cache 里的 fuse 回填到下拉框（程序化设置，不触发下发）。"""
+        try:
+            value = int(float(self.param_cache.get("fuse", 1)))
+        except (TypeError, ValueError):
+            value = 1
+        label = FUSE_LABEL_BY_VALUE.get(value, FUSE_LABEL_BY_VALUE[1])
+        self._imu_fuse_suppress = True
+        self.imu_fuse_var.set(label)
+        self._imu_fuse_suppress = False
+
+    def _selected_imu_index(self):
+        """返回列表里选中行的槽位号；没选中返回 None。
+
+        行号通常就等于 s<i> 的 i（协议保证连续不跳号），但这里仍然从当前
+        快照的 index 字段取一次：万一列表还没跟上帧（刚 add/del 完），
+        按快照删才不会删错。
+        """
+        selection = self.imu_list.curselection()
+        if not selection:
+            return None
+        position = int(selection[0])
+        sensors = list(self.link.imu.get("sensors", []) or [])
+        if 0 <= position < len(sensors):
+            try:
+                return int(sensors[position].get("index", position))
+            except (TypeError, ValueError):
+                return position
+        return position
+
+    def _on_imu_scan(self) -> None:
+        if not self._require_link():
+            return
+        threading.Thread(target=self._imu_scan_worker, daemon=True).start()
+
+    def _imu_scan_worker(self) -> None:
+        try:
+            self.link.imu_scan()
+            self.root.after(0, lambda: self._apply_imu_state("IMU 重新扫描完成"))
+        except Exception as exc:  # noqa: BLE001
+            # 用默认参数把异常文本绑进 lambda：except 块结束后 exc 会被删除
+            self.root.after(0, lambda e=exc: self._log(f"IMU 重新扫描失败: {e}"))
+
+    def _on_imu_auto(self) -> None:
+        if not self._require_link():
+            return
+        # auto 会清掉手工配置（真机写 NVS），先问一句；代价是用户点一下要等弹窗。
+        if not messagebox.askyesno(
+            "确认", "回到自动检测？\n手工添加的 IMU 配置会被清除（设备立即写 NVS）。"):
+            return
+        threading.Thread(target=self._imu_auto_worker, daemon=True).start()
+
+    def _imu_auto_worker(self) -> None:
+        try:
+            self.link.imu_auto()
+            self.root.after(0, lambda: self._apply_imu_state("已恢复自动检测（imu auto）"))
+        except Exception as exc:  # noqa: BLE001
+            self.root.after(0, lambda e=exc: self._log(f"IMU 自动检测失败: {e}"))
+
+    def _on_imu_del(self) -> None:
+        if not self._require_link():
+            return
+        index = self._selected_imu_index()
+        if index is None:
+            self._log("请先在 IMU 列表里选中一个传感器，再点『删除选中』")
+            return
+        threading.Thread(target=self._imu_del_worker, args=(index,), daemon=True).start()
+
+    def _imu_del_worker(self, index: int) -> None:
+        try:
+            self.link.imu_del(index)
+            self.root.after(0, lambda: self._apply_imu_state(f"已删除传感器 {index}（imu del）"))
+        except Exception as exc:  # noqa: BLE001
+            self.root.after(0, lambda e=exc: self._log(f"删除 IMU 失败: {e}"))
+
+    def _on_imu_add(self) -> None:
+        if not self._require_link():
+            return
+        bus = self.imu_bus_var.get().strip().lower()
+        pin = self.imu_pin_var.get().strip()
+        imu_type = self.imu_type_var.get().strip().lower()
+        # 先在主线程校验：地址/CS 写错时直接提示，不用起线程也不用等设备 ERR
+        try:
+            pin_text = normalize_imu_pin(bus, pin)
+        except ValueError as exc:
+            self._log(f"添加 IMU 失败: {exc}")
+            return
+        if imu_type not in IMU_TYPES:
+            self._log(f"添加 IMU 失败: 不支持的型号 {imu_type!r}")
+            return
+        threading.Thread(target=self._imu_add_worker, args=(bus, pin_text, imu_type),
+                         daemon=True).start()
+
+    def _imu_add_worker(self, bus: str, pin: str, imu_type: str) -> None:
+        try:
+            self.link.imu_add(bus, pin, imu_type)
+            self.root.after(
+                0, lambda: self._apply_imu_state(f"已添加传感器 {imu_type} {bus}:{pin}（imu add）"))
+        except Exception as exc:  # noqa: BLE001
+            self.root.after(0, lambda e=exc: self._log(f"添加 IMU 失败: {e}"))
+
+    def _on_imu_fuse_changed(self) -> None:
+        """融合方式下拉：写参数 fuse（0/1/2），立刻下发到设备。"""
+        if self._imu_fuse_suppress:
+            return
+        value = FUSE_VALUE_BY_LABEL.get(self.imu_fuse_var.get())
+        if value is None:
+            return
+        if not self._require_link():
+            self._sync_imu_fuse_from_cache()
+            return
+        threading.Thread(target=self._imu_fuse_worker, args=(value,), daemon=True).start()
+
+    def _imu_fuse_worker(self, value: int) -> None:
+        try:
+            actual = self.link.set_param("fuse", value)
+            self.param_cache["fuse"] = actual
+            name = FUSE_MODE_SHORT.get(int(actual), str(actual))
+            self.root.after(0, lambda: self._log(f"融合方式已设为 {name}（fuse={int(actual)}）"))
+            self.root.after(0, self._sync_imu_fuse_from_cache)
+            # $TLM 下一周期会带新的 fuse/kf，状态行由 _update_imu_status 自动跟上
+        except Exception as exc:  # noqa: BLE001
+            self.root.after(0, lambda e=exc: self._log(f"设置融合方式失败: {e}"))
+            self.root.after(0, self._sync_imu_fuse_from_cache)
 
     # ============================================================== 遥测记录
     def _on_toggle_record(self) -> None:

@@ -84,7 +84,8 @@ void setup(void)
     Serial.print(APP_FW_VERSION);
     Serial.println("  loop=200Hz  core: ctrl=1 telem=0");
     Serial.println(" pins: RC1=GPIO32 RC2=GPIO33 ESC=GPIO25 RUD=GPIO26");
-    Serial.println("       SDA=GPIO21 SCL=GPIO22 LED=GPIO2");
+    Serial.println("       I2C SDA=GPIO21 SCL=GPIO22 | SPI SCK=18 MISO=19 MOSI=23 CS=4/13");
+    Serial.println("       LED=GPIO2");
     Serial.println("==================================================");
 
     /* 2. 全部外设与应用的初始化（含 0.5s 陀螺校准、WiFi 非阻塞启动、BLE 初始化） */

@@ -95,6 +95,12 @@ static const param_descriptor_t s_descriptors[] = {
 
     /* ---- 遥测（ESP32 新增，追加在表尾） ---- */
     {"telemhz", offsetof(boat_params_t, telem_hz), PARAM_KIND_F32, 0.0f, (float)APP_TELEM_HZ_MAX, 1},
+
+    /* ---- 多 IMU 融合（ESP32 新增，追加在表尾） ---- */
+    {"fuse", offsetof(boat_params_t, fuse_mode), PARAM_KIND_U8, 0.0f, 2.0f, 0},
+    {"kfqa", offsetof(boat_params_t, kf_q_angle), PARAM_KIND_F32, 0.0f, 100.0f, 2},
+    {"kfqb", offsetof(boat_params_t, kf_q_bias), PARAM_KIND_F32, 0.0f, 100.0f, 2},
+    {"kfr", offsetof(boat_params_t, kf_r), PARAM_KIND_F32, 0.1f, 1000.0f, 1},
 };
 
 static boat_params_t s_params;
@@ -247,6 +253,11 @@ void PARAM_ResetDefaults(void)
     s_params.imu_deadzone_dps = APP_DEFAULT_IMU_DEADZONE_DPS;
 
     s_params.telem_hz = APP_DEFAULT_TELEM_HZ;
+
+    s_params.fuse_mode = (uint8_t)APP_DEFAULT_FUSE_MODE;
+    s_params.kf_q_angle = APP_DEFAULT_KF_Q_ANGLE;
+    s_params.kf_q_bias = APP_DEFAULT_KF_Q_BIAS;
+    s_params.kf_r = APP_DEFAULT_KF_R;
 
     PARAM_Touch();
 }

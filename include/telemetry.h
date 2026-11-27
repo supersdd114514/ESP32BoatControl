@@ -47,6 +47,12 @@ int TELEM_BuildHB(char *buf, size_t size);
  */
 int TELEM_BuildTLM(char *buf, size_t size);
 
+/**
+ * @brief 只组帧不发送：$IMU（传感器列表 + 融合状态，`imu` 命令应答用）
+ * @return 写入的字符数（<=0 表示失败）
+ */
+int TELEM_BuildIMU(char *buf, size_t size);
+
 /** 已发送的遥测帧数（统计） */
 uint32_t TELEM_FrameCount(void);
 
