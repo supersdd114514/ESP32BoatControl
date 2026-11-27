@@ -1,0 +1,11 @@
+# ESP32BoatControl 上位机依赖
+#
+# 两种都是**可选**依赖：缺了对应的链路用不了，但 GUI(--mock)、CLI(--tcp/--udp)、
+# selftest 全部能正常跑（代码里是 lazy import + 缺依赖时明确提示）。
+#
+# 串口链路（serial）
+pyserial>=3.5
+#
+# BLE 链路（Nordic UART Service）。需要 Python 3.8+；无外网时可不装。
+# 安装后用: python cli.py --ble ESP32BoatControl
+# bleak>=0.22

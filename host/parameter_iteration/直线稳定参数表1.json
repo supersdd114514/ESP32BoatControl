@@ -1,0 +1,43 @@
+{
+  "format": "STM32BoatControl.params",
+  "version": 1,
+  "saved_at": "2026-11-26 22:13:22",
+  "device": {
+    "proto": 1,
+    "firmware": "0.3.0"
+  },
+  "params": {
+    "akd": 0.0,
+    "aki": 0.1,
+    "akimax": 180.0,
+    "akimin": -180.0,
+    "aklpf": 10.0,
+    "akp": 2.0,
+    "armms": 500.0,
+    "armus": 1050.0,
+    "autosave": 1.0,
+    "deadband": 15.0,
+    "ff": 0.8,
+    "fsms": 120.0,
+    "idle": 1000.0,
+    "imudz": 0.5,
+    "imulpf": 30.0,
+    "kd": 0.0,
+    "ki": 0.8,
+    "kimax": 175.0,
+    "kimin": -175.0,
+    "klpf": 30.0,
+    "kp": 3.2,
+    "maxrate": 180.0,
+    "mode": 0.0,
+    "rchalf": 500.0,
+    "rcmax": 2000.0,
+    "rcmid": 1431.0,
+    "rcmin": 1000.0,
+    "rudhalf": 500.0,
+    "rudinv": 1.0,
+    "rudmid": 1500.0,
+    "thrmax": 2000.0,
+    "trim": 0.0
+  }
+}
