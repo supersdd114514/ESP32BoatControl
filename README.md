@@ -182,6 +182,8 @@ ESP32BoatControl/
 ├── src/                        同名 .cpp 实现 + main.cpp（setup/loop + 双核任务）
 ├── host/                       ★ Python 地面站（后端 boatlink.py + 前端 gui.py + CLI + mock + 自测）
 ├── docs/PORTING.md             ★ 移植说明：模块映射、RTOS/时序设计、踩坑细节
+├── docs/PCB_DESIGN_GUIDE.md    ★ PCB 设计思路：怎么从芯片手册读出画法、布局/布线/检查清单
+├── hardware/                   ★ 载板 KiCad 工程（导入立创EDA专业版即可）+ 生成/检查脚本
 ├── test/                       PlatformIO 单元测试目录（预留）
 └── lib/                        PlatformIO 私有库目录（未使用）
 ```
@@ -648,4 +650,6 @@ save                  # 立刻落盘（不等 2s）
   - 控制律/协议/参数的原始设计见 [../../STM32BoatControl/README.md](../../STM32BoatControl/README.md)
   - 移植细节（模块映射、时序、取舍）见 [docs/PORTING.md](docs/PORTING.md)
   - 多 IMU 帧格式与命令契约见 [docs/IMU_PROTOCOL.md](docs/IMU_PROTOCOL.md)
+  - 载板硬件（引脚定义/BOM/导入步骤）见 [hardware/ESP32BoatControl_Carrier/README_PCB.md](hardware/ESP32BoatControl_Carrier/README_PCB.md)
+  - PCB 设计思路（怎么从手册读出画法）见 [docs/PCB_DESIGN_GUIDE.md](docs/PCB_DESIGN_GUIDE.md)
   - 地面站用法见 [host/README.md](host/README.md)

@@ -13,3 +13,4 @@ tlm*.csv
 .mock.log
 __pycache__/
 *.pyc
+hardware
